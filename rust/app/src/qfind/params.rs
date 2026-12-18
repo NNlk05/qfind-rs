@@ -13,6 +13,9 @@ pub const HASHBITS: i32 = 15;
 pub const LOOKAHEAD_BUDGET: i64 = 256;
 pub const SPLIT_CACHE_BITS: i32 = 22;
 pub const SPLIT_AUTO_WIDTH: usize = 12;
+/// Auto split threshold at c/6 and slower (`period >= 6 * offset`), where split beat the factored
+/// cone 1.1-1.6x at widths 10-11 in steady-state runs; at c/4-c/5 the cone stays faster below 12.
+pub const SPLIT_AUTO_WIDTH_SLOW: usize = 10;
 
 pub const P_WIDTH: usize = 0;
 pub const P_PERIOD: usize = 1;
@@ -80,6 +83,36 @@ pub struct Config {
     pub init_rows_flag: bool,
     pub flat_parents: bool,
     pub aborting: i32,
+    pub sat: SatPruneOpts,
+}
+
+/// `--sat-prune` and its tuning options (lqfind's SAT pruning, linked from `csrc/lqprune.c`).
+/// Negative values mean "keep the C default".
+#[derive(Clone)]
+pub struct SatPruneOpts {
+    pub enabled: bool,
+    pub horizon: i32,
+    pub factor: i32,
+    pub train_k: i64,
+    pub train_conf: i64,
+    pub solve_conf: i64,
+    pub gate: f64,
+    pub verbose: bool,
+}
+
+impl Default for SatPruneOpts {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            horizon: 0,
+            factor: -1,
+            train_k: -1,
+            train_conf: -1,
+            solve_conf: -1,
+            gate: -1.0,
+            verbose: false,
+        }
+    }
 }
 
 impl Config {
@@ -135,6 +168,7 @@ impl Config {
             init_rows: String::new(),
             init_rows_flag: false,
             flat_parents: false,
+            sat: SatPruneOpts::default(),
             aborting: 0,
         }
     }
@@ -148,12 +182,14 @@ impl Config {
     }
 
     pub fn choose_table_mode(&mut self, width: usize) {
-        // Auto-select factored tables at `W >= 10`, and also at `W = 8..=9` when multi-threaded
-        // (avoids `PairTableWriter` mutex contention and L3 thrashing across worker threads while
-        // keeping single-threaded `W = 8..=9` behavior identical to C).
+        // Auto-select factored tables at `W >= 9`, and also at `W = 8` when multi-threaded (avoids
+        // `PairTableWriter` mutex contention and L3 thrashing across worker threads). At `W = 9`
+        // factored is faster single-threaded too (1.1-1.5x steady state); at `W = 8` pair is faster
+        // single-threaded. Exhaustive either way, but list order differs from per-pair tables, so
+        // `-t 1` output at `W = 9` no longer matches C line for line.
         self.use_factored = self.table_mode == 2
             || (self.table_mode == 0
-                && (width >= 10 || (width >= 8 && self.params[P_NUMTHREADS] > 1)));
+                && (width >= 9 || (width == 8 && self.params[P_NUMTHREADS] > 1)));
         if self.use_factored && width < 4 {
             if self.table_mode == 2 {
                 eprintln!("Warning: factored tables need width >= 4; using per-pair tables.");
@@ -164,7 +200,10 @@ impl Config {
             1 => 0,
             2 => 1,
             3 => 2,
-            _ => i32::from(width >= SPLIT_AUTO_WIDTH),
+            _ => {
+                let slow = self.params[P_PERIOD] >= 6 * self.params[P_OFFSET];
+                i32::from(width >= SPLIT_AUTO_WIDTH || (slow && width >= SPLIT_AUTO_WIDTH_SLOW))
+            }
         };
         if self.use_split_lookahead != 0 && width < 4 {
             self.use_split_lookahead = 0;
@@ -226,14 +265,16 @@ pub fn print_help() {
             "                                from 25% faster to 60% slower depending on the\n",
             "                                search.\n",
             "  --tables <auto|pair|factored> lookup table representation (default: auto =\n",
-            "                                per-pair below width 10, factored from 10).\n",
+            "                                per-pair below width 9, factored from 9; also\n",
+            "                                factored at width 8 with more than 1 thread).\n",
             "                                factored needs a few MB instead of about 1.5 GB\n",
             "                                at width 10 (about 7x more per extra width) and\n",
-            "                                is about as fast or faster from width 10; per-pair\n",
-            "                                is faster below.  Exhaustive either way.\n",
+            "                                is faster from width 9; per-pair is faster below\n",
+            "                                with 1 thread.  Exhaustive either way.\n",
             "  --lookahead-method <auto|cone|split|hybrid>\n",
             "                                how the full lookahead test is computed (default:\n",
-            "                                auto = split from width 12, cone below).  All\n",
+            "                                auto = split from width 12, or from width 10\n",
+            "                                at c/6 and slower; cone below).  All\n",
             "                                give the same answers, so the search is the same;\n",
             "                                only speed differs.  cone: whole rows (cost per\n",
             "                                test grows with width); split: low and high half\n",
@@ -245,6 +286,29 @@ pub fn print_help() {
             "  --split-cache-bits <N>        split and hybrid: 2^N cache entries per half,\n",
             "                                shared by all threads (default: {} = {} MB).\n",
             "                                Larger is faster at width 11 and above.\n",
+            "\n",
+            "SAT pruning (from lqfind by Rhombic):\n",
+            "  --sat-prune                   before each node's depth-first search, unit\n",
+            "                                propagation in a persistent per-thread SAT solver\n",
+            "                                (the rows a horizon ahead, with what it learned\n",
+            "                                from earlier nodes) tries to prove the node dead;\n",
+            "                                dead nodes skip the search.  Exact.  Turns itself\n",
+            "                                off for steps where it does not pay.  Gains on\n",
+            "                                deep, slow searches; uses more memory.\n",
+            "  --sat-horizon <N>             rows asked of the solver (default:\n",
+            "                                --sat-prune-factor x (deepening amount + 1),\n",
+            "                                rounded up to 16)\n",
+            "  --sat-prune-factor <F>        see --sat-horizon (default: 2)\n",
+            "  --sat-prune-solve <C>         conflict limit of a solve tried after propagation\n",
+            "                                fails (default: 5000; 0 = never)\n",
+            "  --sat-prune-train <K>         after a dead node whose search cost K times the\n",
+            "                                average training solve, solve it so the solver\n",
+            "                                learns why (default: 4; 0 = never)\n",
+            "  --sat-prune-conflicts <C>     conflict limit of a training solve (default: 5000)\n",
+            "  --sat-prune-gate <F>          test every node while the estimated saving exceeds\n",
+            "                                F times the cost (default: 2; 0 = always)\n",
+            "  --sat-prune-verbose           full per-step report (timings, calibration, gate\n",
+            "                                decision) instead of one line per step\n",
             "\n",
             "Memory options:\n",
             "  -c, --cache-mem <number>      allocate N megabytes per thread for a lookahead\n",
@@ -486,6 +550,14 @@ enum OptCode {
     LookaheadBudget,
     SplitCacheBits,
     FlatParents,
+    SatPrune,
+    SatHorizon,
+    SatPruneFactor,
+    SatPruneTrain,
+    SatPruneConflicts,
+    SatPruneSolve,
+    SatPruneGate,
+    SatPruneVerbose,
     MissingArg,
     Unknown,
 }
@@ -530,6 +602,14 @@ fn lookup_long_opt(name: &str) -> Option<(OptCode, bool)> {
         "lookahead-budget" => (OptCode::LookaheadBudget, true),
         "split-cache-bits" => (OptCode::SplitCacheBits, true),
         "flat-parents" => (OptCode::FlatParents, false),
+        "sat-prune" => (OptCode::SatPrune, false),
+        "sat-horizon" => (OptCode::SatHorizon, true),
+        "sat-prune-factor" => (OptCode::SatPruneFactor, true),
+        "sat-prune-train" => (OptCode::SatPruneTrain, true),
+        "sat-prune-conflicts" => (OptCode::SatPruneConflicts, true),
+        "sat-prune-solve" => (OptCode::SatPruneSolve, true),
+        "sat-prune-gate" => (OptCode::SatPruneGate, true),
+        "sat-prune-verbose" => (OptCode::SatPruneVerbose, false),
         _ => return None,
     };
     Some(entry)
@@ -778,6 +858,38 @@ pub fn parse_options(cfg: &mut Config, args: &[String]) -> Result<bool, u8> {
             }
             OptCode::FlatParents => {
                 cfg.flat_parents = true;
+            }
+            OptCode::SatPrune => cfg.sat.enabled = true,
+            OptCode::SatHorizon => {
+                cfg.sat.horizon = read_int(cfg, opt_name, opt_arg.unwrap_or(""));
+                if cfg.sat.horizon < 1 || cfg.sat.horizon > 1000 {
+                    cfg.print_error("SAT horizon must be between 1 and 1000.");
+                }
+            }
+            OptCode::SatPruneFactor => {
+                cfg.sat.factor = read_int(cfg, opt_name, opt_arg.unwrap_or(""));
+                if cfg.sat.factor < 1 {
+                    cfg.print_error("--sat-prune-factor must be positive.");
+                }
+            }
+            OptCode::SatPruneTrain => {
+                cfg.sat.train_k = i64::from(read_int(cfg, opt_name, opt_arg.unwrap_or("")).max(0));
+            }
+            OptCode::SatPruneConflicts => {
+                cfg.sat.train_conf =
+                    i64::from(read_int(cfg, opt_name, opt_arg.unwrap_or("")).max(1));
+            }
+            OptCode::SatPruneSolve => {
+                cfg.sat.solve_conf =
+                    i64::from(read_int(cfg, opt_name, opt_arg.unwrap_or("")).max(0));
+            }
+            OptCode::SatPruneVerbose => cfg.sat.verbose = true,
+            OptCode::SatPruneGate => {
+                let arg = opt_arg.unwrap_or("");
+                match arg.trim().parse::<f64>() {
+                    Ok(v) if v >= 0.0 => cfg.sat.gate = v,
+                    _ => cfg.opt_error("invalid --sat-prune-gate value ", arg),
+                }
             }
             OptCode::LookaheadMethod => {
                 let arg = opt_arg.unwrap_or("");
