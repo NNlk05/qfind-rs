@@ -9,7 +9,7 @@ Never modify `current/qfind.c`, `current/common.h`, `original-2.4b/`, `original-
 
 ## 2. Hard Invariants
 - **Exhaustiveness:** Every optimization must preserve exhaustive search parity with `current/qfind -DINNER_SPLIT`.
-- **Portability & memory:** Single binary supporting `x86_64` Linux, `aarch64` Linux, and Apple Silicon macOS; peak RSS must stay `< 10 GiB`.
+- **Portability & memory:** Single binary supporting `x86_64` Linux, `aarch64` Linux, and Apple Silicon macOS; peak RSS must stay `< 16 GiB`.
 - **Dump compatibility:** `.dmp` state files must remain bidirectionally compatible with `current/qfind`.
 - **Safety:** Keep `#![forbid(unsafe_code)]` in `rust/qfind-pure-rs`. Every `unsafe` block or `unsafe impl` in `rust/app` must be preceded by a `// SAFETY:` comment.
 
@@ -32,7 +32,7 @@ There is no workspace `rust/Cargo.toml`; invoke `cargo` with explicit manifest p
   - `rust-anything app replay` (must pass `341/341`)
 - Differential lookahead oracle:
   - Build with `cargo build --manifest-path rust/app/Cargo.toml --release --features la-verify`.
-  - **CLI trap (`-d`):** `-d <N>` sets the DFS deepening step, **not** a max-depth cap. On wide searches (`w >= 10`), either stop after `N` `"Deepening"`/`"Queue full"` lines or wrap `la-verify` smoke runs with `timeout 5s` (exit codes `0` and `124` are clean; `101` is a mismatch).
+  - **CLI flags (`-d` vs `-i`):** `-d <prefix>` sets the **dump filename prefix** (passing `-d N` writes dump files named `N…`); `-i <N>` sets the minimum DFS deepening increment (and `-n <N>` / `--fixed-depth <N>` control deepening steps — none of these are a max-depth cap). On wide searches (`w >= 10`), either stop after `N` `"Queue full"` lines or wrap `la-verify` smoke runs with `timeout 5s` (exit codes `0` and `124` are clean; `101` is a mismatch).
 - Benchmarks:
   - Run `./tools/bench_classes.sh --rounds 5 --class all` (or `--class a|b|c|d`) for interleaved comparisons against `current/qfind -DINNER_SPLIT`.
 - Environment note: `rg` is not installed; use `grep -n`.

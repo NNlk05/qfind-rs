@@ -13,6 +13,7 @@ pub const HASHBITS: i32 = 15;
 pub const LOOKAHEAD_BUDGET: i64 = 256;
 pub const SPLIT_CACHE_BITS: i32 = 22;
 pub const SPLIT_AUTO_WIDTH: usize = 12;
+pub const SPLIT_AUTO_WIDTH_SLOW: usize = 10;
 
 pub const P_WIDTH: usize = 0;
 pub const P_PERIOD: usize = 1;
@@ -69,6 +70,7 @@ pub struct Config {
     pub use_split_lookahead: i32,
     pub lookahead_budget: i64,
     pub split_cache_bits: i32,
+    pub split_cache_bits_explicit: bool,
     pub dump_root: String,
     pub true_dump_root: String,
     pub dump_mode: i32,
@@ -125,6 +127,7 @@ impl Config {
             use_split_lookahead: 0,
             lookahead_budget: LOOKAHEAD_BUDGET,
             split_cache_bits: SPLIT_CACHE_BITS,
+            split_cache_bits_explicit: false,
             dump_root: "dump-@time-".to_string(),
             true_dump_root: String::new(),
             dump_mode: D_OVERWRITE,
@@ -148,26 +151,43 @@ impl Config {
     }
 
     pub fn choose_table_mode(&mut self, width: usize) {
-        // Auto-select factored tables at `W >= 10`, and also at `W = 8..=9` when multi-threaded
-        // (avoids `PairTableWriter` mutex contention and L3 thrashing across worker threads while
-        // keeping single-threaded `W = 8..=9` behavior identical to C).
+        // Auto-select factored tables at `W >= 9` (faster and 10-50x smaller than pair tables even
+        // at `-t 1`), and also at `W = 8` when multi-threaded (avoids `PairTableWriter` contention
+        // while preserving `-t 1` `W = 8` pair-table ordering).
         self.use_factored = self.table_mode == 2
             || (self.table_mode == 0
-                && (width >= 10 || (width >= 8 && self.params[P_NUMTHREADS] > 1)));
+                && (width >= 9 || (width >= 8 && self.params[P_NUMTHREADS] > 1)));
         if self.use_factored && width < 4 {
             if self.table_mode == 2 {
                 eprintln!("Warning: factored tables need width >= 4; using per-pair tables.");
             }
             self.use_factored = false;
         }
+        // Auto-select split lookahead from `W >= 12` at all speeds and `W >= 10` at low speeds
+        // (`< c/6`, i.e., `period > 6 * offset`), where O29 `r11`-keyed split beats factored cone
+        // across both short and long runs with width-scaled cache bits.
+        let slow_speed = self.params[P_PERIOD] > 6 * self.params[P_OFFSET];
         self.use_split_lookahead = match self.lookahead_method {
             1 => 0,
             2 => 1,
             3 => 2,
-            _ => i32::from(width >= SPLIT_AUTO_WIDTH),
+            _ => i32::from(
+                width >= SPLIT_AUTO_WIDTH || (slow_speed && width >= SPLIT_AUTO_WIDTH_SLOW),
+            ),
         };
         if self.use_split_lookahead != 0 && width < 4 {
             self.use_split_lookahead = 0;
+        }
+        // Scale the default split cache with width when `--split-cache-bits` was not passed
+        // explicitly: O29 `r11` keying halves the unique key space, so `W = 10..=11` -> 19
+        // (144 MB), `W = 12` -> 21 (576 MB, matching old 22-bit collision rate at half RSS),
+        // and `SPLIT_CACHE_BITS` (22 = 1152 MB) for `W >= 13` / explicit small-width runs.
+        if !self.split_cache_bits_explicit {
+            self.split_cache_bits = match width {
+                10 | 11 => 19,
+                12 => 21,
+                _ => SPLIT_CACHE_BITS,
+            };
         }
     }
 
@@ -772,6 +792,7 @@ pub fn parse_options(cfg: &mut Config, args: &[String]) -> Result<bool, u8> {
             }
             OptCode::SplitCacheBits => {
                 cfg.split_cache_bits = read_int(cfg, opt_name, opt_arg.unwrap_or(""));
+                cfg.split_cache_bits_explicit = true;
                 if cfg.split_cache_bits < 8 || cfg.split_cache_bits > 30 {
                     cfg.print_error("split cache bits must be between 8 and 30.");
                 }

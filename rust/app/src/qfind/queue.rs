@@ -60,18 +60,18 @@ pub struct Queue {
 
 /// Allocates a zero-initialized `Vec<T>` via `alloc_zeroed` (`calloc`) so the OS provides
 /// demand-zeroed anonymous pages without eagerly faulting untouched memory at startup.
-fn try_alloc_zeroed_vec<T: Copy>(len: usize) -> Option<Vec<T>> {
-    if len == 0 {
+fn try_alloc_zeroed_vec<T: super::sys::Zeroable>(len: usize) -> Option<Vec<T>> {
+    if len == 0 || std::mem::size_of::<T>() == 0 {
         return Some(Vec::new());
     }
     let layout = std::alloc::Layout::array::<T>(len).ok()?;
-    // SAFETY: `len > 0` and `T` is `u16`/`u32` (non-ZST, valid when zero-initialized).
+    // SAFETY: `len > 0` and `T: Zeroable` guarantees non-ZST and valid all-zero bit pattern.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
     if ptr.is_null() {
         return None;
     }
     // SAFETY: `ptr` was allocated with `layout` for `len` elements of `T` via the global
-    // allocator and zero-initialized, which is a valid bit pattern for `T`.
+    // allocator and zero-initialized, which is a valid bit pattern for `T: Zeroable`.
     Some(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
 

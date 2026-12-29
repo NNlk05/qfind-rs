@@ -8,14 +8,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::dump::{DumpTracker, do_compact_with_dump};
+#[cfg(not(feature = "la-verify"))]
+use super::lookahead::look_ahead_cached;
 use super::lookahead::{
-    LookaheadConfig, SplitCache, WorkerScratch, look_ahead, look_ahead_factored_w,
-    look_ahead_pair_w, look_ahead_split_w,
+    LookaheadConfig, SplitCache, WorkerScratch, look_ahead, look_ahead_cone_depth_w,
+    look_ahead_factored_w, look_ahead_pair_w, look_ahead_split_w,
 };
 use super::params::{
     Config, D_DISABLED, D_OVERWRITE, DUMPFAILURE, DUMPLIMIT, DUMPPENDING, DUMPRESET, DUMPSUCCESS,
     MAXPERIOD, P_DEPTHLIMIT, P_DUMPINTERVAL, P_DUMPMODE, P_EARLYEXIT, P_EVERYDEPTH, P_FIRSTDEEP,
-    P_LONGEST, P_MINEXTENSION, P_NUMTHREADS, P_PERIOD, P_PRINTDEEP,
+    P_LONGEST, P_MEMLIMIT, P_MINEXTENSION, P_NUMTHREADS, P_PERIOD, P_PRINTDEEP,
 };
 use super::queue::{Node, Queue, Row};
 use super::rle::OutputState;
@@ -31,6 +33,10 @@ const MODE_DYNAMIC: u8 = 0;
 const MODE_PAIR: u8 = 1;
 const MODE_FACTORED: u8 = 2;
 const MODE_SPLIT: u8 = 3;
+const MODE_PAIR_PREBUILT: u8 = 4;
+const MODE_PAIR_ALT: u8 = 5;
+const MODE_FACTORED_ALT: u8 = 6;
+const MODE_PAIR_PREBUILT_ALT: u8 = 7;
 
 /// Persistent thread pool matching OpenMP's warm worker-pool reuse (main thread runs `tid = 0`,
 /// helper threads run `tid = 1..num_threads`).
@@ -78,7 +84,7 @@ impl PersistentPool {
         let avail = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(2);
-        let oversubscribed = num_threads >= avail;
+        let oversubscribed = num_threads > avail;
         let shared = Arc::new(PoolShared {
             coord: CachePadded::new(PoolCoord {
                 generation: AtomicUsize::new(0),
@@ -113,7 +119,7 @@ impl PersistentPool {
             let s = Arc::clone(&self.shared);
             handles.push(std::thread::spawn(move || {
                 let mut local_gen = 0usize;
-                let spin_ceiling = Duration::from_millis(1);
+                let spin_ceiling = Duration::from_micros(250);
                 loop {
                     let mut spins = 0u32;
                     let mut spin_start: Option<Instant> = None;
@@ -329,8 +335,11 @@ enum CandSrc {
 unsafe impl Send for CandSrc {}
 
 impl CandSrc {
+    /// # Safety
+    /// Caller must guarantee `idx` is within the slice length stored in `self`, and for
+    /// `CandSrc::LevelBuf` that `level < level_bufs.len()` and `idx < level_bufs[level].len()`.
     #[inline(always)]
-    fn get_elem_at(&self, level_bufs: &[Box<[u16]>], level: usize, idx: usize) -> u16 {
+    unsafe fn get_elem_at(&self, level_bufs: &[Box<[u16]>], level: usize, idx: usize) -> u16 {
         match *self {
             CandSrc::Empty => unreachable!(),
             CandSrc::ArenaU8(ptr, len) => {
@@ -373,6 +382,11 @@ pub struct SearchContext {
     pre_stride: usize,
     pre_n: usize,
     pre_cursor: usize,
+    /// Adaptive cone-vs-split calibration for boundary auto widths (`W = 10..=11`):
+    /// `0` = off, `1` = armed, `2` = decided.
+    auto_split_state: u8,
+    auto_split_retries: u8,
+    last_deep_ms: u64,
 }
 
 impl SearchContext {
@@ -397,6 +411,22 @@ impl SearchContext {
             .collect();
         let pool = PersistentPool::new(num_threads);
         let pre_stride = (tables.decode_cap + 127) & !127;
+        let split_bytes = 288i64 << (cfg.split_cache_bits.clamp(1, 30) as u32);
+        let mem_allows_split = cfg.params[P_MEMLIMIT] < 0
+            || (memusage.load(Ordering::Relaxed) + split_bytes)
+                <= (i64::from(cfg.params[P_MEMLIMIT]) << 20);
+        let auto_split_state = if cfg.lookahead_method == 0
+            && la_cfg.lookahead_depth == 3
+            && !la_cfg.use_cache
+            && la_cfg.use_split_lookahead == 0
+            && tables.use_factored
+            && (tables.width == 10 || tables.width == 11)
+            && mem_allows_split
+        {
+            1
+        } else {
+            0
+        };
         Self {
             start,
             cfg,
@@ -419,6 +449,9 @@ impl SearchContext {
             pre_stride,
             pre_n: 0,
             pre_cursor: 0,
+            auto_split_state,
+            auto_split_retries: 0,
+            last_deep_ms: 0,
         }
     }
 
@@ -466,7 +499,8 @@ impl SearchContext {
             }
             x += 1;
         }
-        if n < 2 {
+        let min_batch = if self.tables.width >= 10 { 2 } else { 16 };
+        if n < min_batch {
             self.pre_n = 0;
             self.pre_cursor = 0;
             return;
@@ -507,35 +541,71 @@ impl SearchContext {
             };
         }
 
-        if la_cfg.lookahead_depth == 3 && !la_cfg.use_cache {
+        let pair_prebuilt = tables
+            .pair
+            .as_ref()
+            .is_some_and(super::tables::PairTables::is_prebuilt_fast);
+        let plain_depth3 =
+            la_cfg.lookahead_depth == 3 && !la_cfg.use_cache && la_cfg.use_split_lookahead != 2;
+        let dispatch_split = if la_cfg.lookahead_depth == 3 {
+            la_cfg.use_split_lookahead
+        } else {
+            0
+        };
+        if plain_depth3 {
             match (
                 tables.width,
-                la_cfg.use_split_lookahead,
+                dispatch_split,
                 tables.use_factored,
+                pair_prebuilt,
             ) {
-                (4, 0, false) => run_precompute!(4, MODE_PAIR),
-                (5, 0, false) => run_precompute!(5, MODE_PAIR),
-                (6, 0, false) => run_precompute!(6, MODE_PAIR),
-                (7, 0, false) => run_precompute!(7, MODE_PAIR),
-                (8, 0, false) => run_precompute!(8, MODE_PAIR),
-                (9, 0, false) => run_precompute!(9, MODE_PAIR),
-                (10, 0, false) => run_precompute!(10, MODE_PAIR),
-                (6, 0, true) => run_precompute!(6, MODE_FACTORED),
-                (7, 0, true) => run_precompute!(7, MODE_FACTORED),
-                (8, 0, true) => run_precompute!(8, MODE_FACTORED),
-                (9, 0, true) => run_precompute!(9, MODE_FACTORED),
-                (10, 0, true) => run_precompute!(10, MODE_FACTORED),
-                (11, 0, true) => run_precompute!(11, MODE_FACTORED),
-                (12, 0, true) => run_precompute!(12, MODE_FACTORED),
-                (10, 1, _) => run_precompute!(10, MODE_SPLIT),
-                (11, 1, _) => run_precompute!(11, MODE_SPLIT),
-                (12, 1, _) => run_precompute!(12, MODE_SPLIT),
-                (13, 1, _) => run_precompute!(13, MODE_SPLIT),
-                (14, 1, _) => run_precompute!(14, MODE_SPLIT),
+                (4, 0, false, true) => run_precompute!(4, MODE_PAIR_PREBUILT),
+                (5, 0, false, true) => run_precompute!(5, MODE_PAIR_PREBUILT),
+                (6, 0, false, true) => run_precompute!(6, MODE_PAIR_PREBUILT),
+                (7, 0, false, true) => run_precompute!(7, MODE_PAIR_PREBUILT),
+                (4, 0, false, false) => run_precompute!(4, MODE_PAIR),
+                (5, 0, false, false) => run_precompute!(5, MODE_PAIR),
+                (6, 0, false, false) => run_precompute!(6, MODE_PAIR),
+                (7, 0, false, false) => run_precompute!(7, MODE_PAIR),
+                (8, 0, false, _) => run_precompute!(8, MODE_PAIR),
+                (9, 0, false, _) => run_precompute!(9, MODE_PAIR),
+                (10, 0, false, _) => run_precompute!(10, MODE_PAIR),
+                (6, 0, true, _) => run_precompute!(6, MODE_FACTORED),
+                (7, 0, true, _) => run_precompute!(7, MODE_FACTORED),
+                (8, 0, true, _) => run_precompute!(8, MODE_FACTORED),
+                (9, 0, true, _) => run_precompute!(9, MODE_FACTORED),
+                (10, 0, true, _) => run_precompute!(10, MODE_FACTORED),
+                (11, 0, true, _) => run_precompute!(11, MODE_FACTORED),
+                (12, 0, true, _) => run_precompute!(12, MODE_FACTORED),
+                (10, 1, _, _) => run_precompute!(10, MODE_SPLIT),
+                (11, 1, _, _) => run_precompute!(11, MODE_SPLIT),
+                (12, 1, _, _) => run_precompute!(12, MODE_SPLIT),
+                (13, 1, _, _) => run_precompute!(13, MODE_SPLIT),
+                (14, 1, _, _) => run_precompute!(14, MODE_SPLIT),
                 _ => run_precompute!(0, MODE_DYNAMIC),
             }
         } else {
-            run_precompute!(0, MODE_DYNAMIC);
+            match (tables.width, 0usize, tables.use_factored, pair_prebuilt) {
+                (4, 0, false, true) => run_precompute!(4, MODE_PAIR_PREBUILT_ALT),
+                (5, 0, false, true) => run_precompute!(5, MODE_PAIR_PREBUILT_ALT),
+                (6, 0, false, true) => run_precompute!(6, MODE_PAIR_PREBUILT_ALT),
+                (7, 0, false, true) => run_precompute!(7, MODE_PAIR_PREBUILT_ALT),
+                (4, 0, false, false) => run_precompute!(4, MODE_PAIR_ALT),
+                (5, 0, false, false) => run_precompute!(5, MODE_PAIR_ALT),
+                (6, 0, false, false) => run_precompute!(6, MODE_PAIR_ALT),
+                (7, 0, false, false) => run_precompute!(7, MODE_PAIR_ALT),
+                (8, 0, false, _) => run_precompute!(8, MODE_PAIR_ALT),
+                (9, 0, false, _) => run_precompute!(9, MODE_PAIR_ALT),
+                (10, 0, false, _) => run_precompute!(10, MODE_PAIR_ALT),
+                (6, 0, true, _) => run_precompute!(6, MODE_FACTORED_ALT),
+                (7, 0, true, _) => run_precompute!(7, MODE_FACTORED_ALT),
+                (8, 0, true, _) => run_precompute!(8, MODE_FACTORED_ALT),
+                (9, 0, true, _) => run_precompute!(9, MODE_FACTORED_ALT),
+                (10, 0, true, _) => run_precompute!(10, MODE_FACTORED_ALT),
+                (11, 0, true, _) => run_precompute!(11, MODE_FACTORED_ALT),
+                (12, 0, true, _) => run_precompute!(12, MODE_FACTORED_ALT),
+                _ => run_precompute!(0, MODE_DYNAMIC),
+            }
         }
 
         self.pre_n = n;
@@ -619,8 +689,10 @@ impl SearchContext {
                 };
                 let mut dropped = false;
                 while first_row < num_candidates
-                    && cand_src.get_elem_at(&self.workers[0].level_decode_bufs, curr_row, first_row)
-                        != saved_row
+                    // SAFETY: `first_row < num_candidates` matches `cand_src`'s length.
+                    && unsafe {
+                        cand_src.get_elem_at(&self.workers[0].level_decode_bufs, curr_row, first_row)
+                    } != saved_row
                 {
                     first_row += 1;
                 }
@@ -630,11 +702,14 @@ impl SearchContext {
                     first_row = 0;
                     dropped = true;
                 } else {
-                    let cand_val = cand_src.get_elem_at(
-                        &self.workers[0].level_decode_bufs,
-                        curr_row,
-                        first_row,
-                    );
+                    // SAFETY: `first_row < num_candidates` matches `cand_src`'s length.
+                    let cand_val = unsafe {
+                        cand_src.get_elem_at(
+                            &self.workers[0].level_decode_bufs,
+                            curr_row,
+                            first_row,
+                        )
+                    };
                     path_rows[curr_row] = cand_val;
                     let (visited, hash_idx) = self.queue.is_visited_with_prefix(
                         visited_prefix,
@@ -710,7 +785,9 @@ impl SearchContext {
             {
                 continue;
             }
-            let cand_val = cand_src.get_elem_at(&self.workers[0].level_decode_bufs, curr_row, i);
+            // SAFETY: `i < num_candidates` matches `cand_src`'s length.
+            let cand_val =
+                unsafe { cand_src.get_elem_at(&self.workers[0].level_decode_bufs, curr_row, i) };
             path_rows[curr_row] = cand_val;
             let (visited, hash_idx) =
                 self.queue
@@ -731,6 +808,7 @@ impl SearchContext {
                     &path_rows,
                     curr_row,
                     row_phase,
+                    i + 1 < num_candidates,
                 )
             };
             if ok {
@@ -803,8 +881,34 @@ impl SearchContext {
         let stack_len = deepening_amount as usize + 4 * (self.cfg.params[P_PERIOD] as usize);
         let early_exit_thresh = num_threads.min(active_len / 4);
 
+        // Deferred parallel prebuild for `W = 6, 7` pair tables before the first deepening:
+        // zero cost on short BFS-only runs, eliminates `Acquire`/`built_bits` checks in DFS.
+        if !self.tables.use_factored
+            && self.tables.width <= super::tables::FLAT_MAX_WIDTH
+            && let Some(ref mut pt) = self.tables.pair
+            && !pt.is_prebuilt()
+        {
+            pt.finish_prebuild_parallel(
+                num_threads,
+                &self.tables.rule_eval,
+                &self.tables.row_order,
+                &self.memusage,
+            );
+        }
+
         let stop_flag = CachePadded::new(AtomicBool::new(false));
         let drain_state = CachePadded::new(AtomicU64::new(num_threads as u64));
+
+        let calibrate_split = self.auto_split_state == 1
+            && active_len >= 64
+            && self.last_deep_ms >= 150
+            && self.start.elapsed() >= Duration::from_millis(400);
+        let mut cal_cone_ns: Vec<u64> = Vec::new();
+        let mut cal_split_ns: Vec<u64> = Vec::new();
+        if calibrate_split {
+            self.split_cache.init_eager();
+        }
+        let deep_start = Instant::now();
 
         let params = &self.cfg.params;
         let phases = &self.phases;
@@ -858,35 +962,107 @@ impl SearchContext {
                 };
             }
 
-            if la_cfg.lookahead_depth == 3 && !la_cfg.use_cache {
-                match (
-                    tables.width,
-                    la_cfg.use_split_lookahead,
-                    tables.use_factored,
-                ) {
-                    (4, 0, false) => run_single!(4, MODE_PAIR),
-                    (5, 0, false) => run_single!(5, MODE_PAIR),
-                    (6, 0, false) => run_single!(6, MODE_PAIR),
-                    (7, 0, false) => run_single!(7, MODE_PAIR),
-                    (8, 0, false) => run_single!(8, MODE_PAIR),
-                    (9, 0, false) => run_single!(9, MODE_PAIR),
-                    (10, 0, false) => run_single!(10, MODE_PAIR),
-                    (6, 0, true) => run_single!(6, MODE_FACTORED),
-                    (7, 0, true) => run_single!(7, MODE_FACTORED),
-                    (8, 0, true) => run_single!(8, MODE_FACTORED),
-                    (9, 0, true) => run_single!(9, MODE_FACTORED),
-                    (10, 0, true) => run_single!(10, MODE_FACTORED),
-                    (11, 0, true) => run_single!(11, MODE_FACTORED),
-                    (12, 0, true) => run_single!(12, MODE_FACTORED),
-                    (10, 1, _) => run_single!(10, MODE_SPLIT),
-                    (11, 1, _) => run_single!(11, MODE_SPLIT),
-                    (12, 1, _) => run_single!(12, MODE_SPLIT),
-                    (13, 1, _) => run_single!(13, MODE_SPLIT),
-                    (14, 1, _) => run_single!(14, MODE_SPLIT),
+            if calibrate_split {
+                macro_rules! run_single_cal {
+                    ($w:literal) => {
+                        deepen_calibrate_single::<$w>(
+                            &mut self.queue,
+                            params,
+                            phases,
+                            tables,
+                            la_cfg,
+                            split_cache,
+                            output,
+                            longest,
+                            aborting,
+                            memusage,
+                            worker,
+                            dfs_scratch,
+                            q_head,
+                            active_len,
+                            next_rephase,
+                            base_depth,
+                            deepening_amount as usize,
+                            early_exit_thresh,
+                            &stop_flag,
+                            &mut cal_cone_ns,
+                            &mut cal_split_ns,
+                        )
+                    };
+                }
+                match tables.width {
+                    10 => run_single_cal!(10),
+                    11 => run_single_cal!(11),
                     _ => run_single!(0, MODE_DYNAMIC),
                 }
             } else {
-                run_single!(0, MODE_DYNAMIC);
+                let pair_prebuilt = tables
+                    .pair
+                    .as_ref()
+                    .is_some_and(super::tables::PairTables::is_prebuilt_fast);
+                let plain_depth3 = la_cfg.lookahead_depth == 3
+                    && !la_cfg.use_cache
+                    && la_cfg.use_split_lookahead != 2;
+                let dispatch_split = if la_cfg.lookahead_depth == 3 {
+                    la_cfg.use_split_lookahead
+                } else {
+                    0
+                };
+                if plain_depth3 {
+                    match (
+                        tables.width,
+                        dispatch_split,
+                        tables.use_factored,
+                        pair_prebuilt,
+                    ) {
+                        (4, 0, false, true) => run_single!(4, MODE_PAIR_PREBUILT),
+                        (5, 0, false, true) => run_single!(5, MODE_PAIR_PREBUILT),
+                        (6, 0, false, true) => run_single!(6, MODE_PAIR_PREBUILT),
+                        (7, 0, false, true) => run_single!(7, MODE_PAIR_PREBUILT),
+                        (4, 0, false, false) => run_single!(4, MODE_PAIR),
+                        (5, 0, false, false) => run_single!(5, MODE_PAIR),
+                        (6, 0, false, false) => run_single!(6, MODE_PAIR),
+                        (7, 0, false, false) => run_single!(7, MODE_PAIR),
+                        (8, 0, false, _) => run_single!(8, MODE_PAIR),
+                        (9, 0, false, _) => run_single!(9, MODE_PAIR),
+                        (10, 0, false, _) => run_single!(10, MODE_PAIR),
+                        (6, 0, true, _) => run_single!(6, MODE_FACTORED),
+                        (7, 0, true, _) => run_single!(7, MODE_FACTORED),
+                        (8, 0, true, _) => run_single!(8, MODE_FACTORED),
+                        (9, 0, true, _) => run_single!(9, MODE_FACTORED),
+                        (10, 0, true, _) => run_single!(10, MODE_FACTORED),
+                        (11, 0, true, _) => run_single!(11, MODE_FACTORED),
+                        (12, 0, true, _) => run_single!(12, MODE_FACTORED),
+                        (10, 1, _, _) => run_single!(10, MODE_SPLIT),
+                        (11, 1, _, _) => run_single!(11, MODE_SPLIT),
+                        (12, 1, _, _) => run_single!(12, MODE_SPLIT),
+                        (13, 1, _, _) => run_single!(13, MODE_SPLIT),
+                        (14, 1, _, _) => run_single!(14, MODE_SPLIT),
+                        _ => run_single!(0, MODE_DYNAMIC),
+                    }
+                } else {
+                    match (tables.width, 0usize, tables.use_factored, pair_prebuilt) {
+                        (4, 0, false, true) => run_single!(4, MODE_PAIR_PREBUILT_ALT),
+                        (5, 0, false, true) => run_single!(5, MODE_PAIR_PREBUILT_ALT),
+                        (6, 0, false, true) => run_single!(6, MODE_PAIR_PREBUILT_ALT),
+                        (7, 0, false, true) => run_single!(7, MODE_PAIR_PREBUILT_ALT),
+                        (4, 0, false, false) => run_single!(4, MODE_PAIR_ALT),
+                        (5, 0, false, false) => run_single!(5, MODE_PAIR_ALT),
+                        (6, 0, false, false) => run_single!(6, MODE_PAIR_ALT),
+                        (7, 0, false, false) => run_single!(7, MODE_PAIR_ALT),
+                        (8, 0, false, _) => run_single!(8, MODE_PAIR_ALT),
+                        (9, 0, false, _) => run_single!(9, MODE_PAIR_ALT),
+                        (10, 0, false, _) => run_single!(10, MODE_PAIR_ALT),
+                        (6, 0, true, _) => run_single!(6, MODE_FACTORED_ALT),
+                        (7, 0, true, _) => run_single!(7, MODE_FACTORED_ALT),
+                        (8, 0, true, _) => run_single!(8, MODE_FACTORED_ALT),
+                        (9, 0, true, _) => run_single!(9, MODE_FACTORED_ALT),
+                        (10, 0, true, _) => run_single!(10, MODE_FACTORED_ALT),
+                        (11, 0, true, _) => run_single!(11, MODE_FACTORED_ALT),
+                        (12, 0, true, _) => run_single!(12, MODE_FACTORED_ALT),
+                        _ => run_single!(0, MODE_DYNAMIC),
+                    }
+                }
             }
         } else {
             // Split `queue.rows` into immutable ancestors [0..q_head) and atomic active [q_head..q_tail)
@@ -962,35 +1138,142 @@ impl SearchContext {
                 };
             }
 
-            if la_cfg.lookahead_depth == 3 && !la_cfg.use_cache {
-                match (
-                    tables.width,
-                    la_cfg.use_split_lookahead,
-                    tables.use_factored,
-                ) {
-                    (4, 0, false) => run_parallel!(4, MODE_PAIR),
-                    (5, 0, false) => run_parallel!(5, MODE_PAIR),
-                    (6, 0, false) => run_parallel!(6, MODE_PAIR),
-                    (7, 0, false) => run_parallel!(7, MODE_PAIR),
-                    (8, 0, false) => run_parallel!(8, MODE_PAIR),
-                    (9, 0, false) => run_parallel!(9, MODE_PAIR),
-                    (10, 0, false) => run_parallel!(10, MODE_PAIR),
-                    (6, 0, true) => run_parallel!(6, MODE_FACTORED),
-                    (7, 0, true) => run_parallel!(7, MODE_FACTORED),
-                    (8, 0, true) => run_parallel!(8, MODE_FACTORED),
-                    (9, 0, true) => run_parallel!(9, MODE_FACTORED),
-                    (10, 0, true) => run_parallel!(10, MODE_FACTORED),
-                    (11, 0, true) => run_parallel!(11, MODE_FACTORED),
-                    (12, 0, true) => run_parallel!(12, MODE_FACTORED),
-                    (10, 1, _) => run_parallel!(10, MODE_SPLIT),
-                    (11, 1, _) => run_parallel!(11, MODE_SPLIT),
-                    (12, 1, _) => run_parallel!(12, MODE_SPLIT),
-                    (13, 1, _) => run_parallel!(13, MODE_SPLIT),
-                    (14, 1, _) => run_parallel!(14, MODE_SPLIT),
+            if calibrate_split {
+                let cal_samples = Mutex::new((Vec::<u64>::new(), Vec::<u64>::new()));
+                macro_rules! run_parallel_cal {
+                    ($w:literal) => {
+                        self.pool.run(|tid| {
+                            // SAFETY: `tid < num_threads <= self.workers.len()` and each thread has a unique `tid`.
+                            let worker = unsafe { &mut *workers_ptr.ptr_at(tid) };
+                            worker.ensure_decode_bufs(stack_len);
+                            // SAFETY: `tid < num_threads <= self.dfs_scratches.len()` and each thread has a unique `tid`.
+                            let dfs_scratch = unsafe { &mut *dfs_ptr.ptr_at(tid) };
+                            dfs_scratch.ensure_len(stack_len);
+                            deepen_calibrate_parallel_worker::<$w>(
+                                qv_ref,
+                                params,
+                                phases,
+                                tables,
+                                la_cfg,
+                                split_cache,
+                                output,
+                                longest,
+                                aborting,
+                                memusage,
+                                worker,
+                                dfs_scratch,
+                                q_head,
+                                active_len,
+                                next_rephase,
+                                base_depth,
+                                deepening_amount as usize,
+                                early_exit_thresh,
+                                &cursor,
+                                &stop_flag,
+                                &drain_state,
+                                &cal_samples,
+                            );
+                        })
+                    };
+                }
+                match tables.width {
+                    10 => run_parallel_cal!(10),
+                    11 => run_parallel_cal!(11),
                     _ => run_parallel!(0, MODE_DYNAMIC),
                 }
+                let (c_ns, s_ns) = cal_samples.into_inner().expect("cal_samples mutex");
+                cal_cone_ns = c_ns;
+                cal_split_ns = s_ns;
             } else {
-                run_parallel!(0, MODE_DYNAMIC);
+                let pair_prebuilt = tables
+                    .pair
+                    .as_ref()
+                    .is_some_and(super::tables::PairTables::is_prebuilt_fast);
+                let plain_depth3 = la_cfg.lookahead_depth == 3
+                    && !la_cfg.use_cache
+                    && la_cfg.use_split_lookahead != 2;
+                let dispatch_split = if la_cfg.lookahead_depth == 3 {
+                    la_cfg.use_split_lookahead
+                } else {
+                    0
+                };
+                if plain_depth3 {
+                    match (
+                        tables.width,
+                        dispatch_split,
+                        tables.use_factored,
+                        pair_prebuilt,
+                    ) {
+                        (4, 0, false, true) => run_parallel!(4, MODE_PAIR_PREBUILT),
+                        (5, 0, false, true) => run_parallel!(5, MODE_PAIR_PREBUILT),
+                        (6, 0, false, true) => run_parallel!(6, MODE_PAIR_PREBUILT),
+                        (7, 0, false, true) => run_parallel!(7, MODE_PAIR_PREBUILT),
+                        (4, 0, false, false) => run_parallel!(4, MODE_PAIR),
+                        (5, 0, false, false) => run_parallel!(5, MODE_PAIR),
+                        (6, 0, false, false) => run_parallel!(6, MODE_PAIR),
+                        (7, 0, false, false) => run_parallel!(7, MODE_PAIR),
+                        (8, 0, false, _) => run_parallel!(8, MODE_PAIR),
+                        (9, 0, false, _) => run_parallel!(9, MODE_PAIR),
+                        (10, 0, false, _) => run_parallel!(10, MODE_PAIR),
+                        (6, 0, true, _) => run_parallel!(6, MODE_FACTORED),
+                        (7, 0, true, _) => run_parallel!(7, MODE_FACTORED),
+                        (8, 0, true, _) => run_parallel!(8, MODE_FACTORED),
+                        (9, 0, true, _) => run_parallel!(9, MODE_FACTORED),
+                        (10, 0, true, _) => run_parallel!(10, MODE_FACTORED),
+                        (11, 0, true, _) => run_parallel!(11, MODE_FACTORED),
+                        (12, 0, true, _) => run_parallel!(12, MODE_FACTORED),
+                        (10, 1, _, _) => run_parallel!(10, MODE_SPLIT),
+                        (11, 1, _, _) => run_parallel!(11, MODE_SPLIT),
+                        (12, 1, _, _) => run_parallel!(12, MODE_SPLIT),
+                        (13, 1, _, _) => run_parallel!(13, MODE_SPLIT),
+                        (14, 1, _, _) => run_parallel!(14, MODE_SPLIT),
+                        _ => run_parallel!(0, MODE_DYNAMIC),
+                    }
+                } else {
+                    match (tables.width, 0usize, tables.use_factored, pair_prebuilt) {
+                        (4, 0, false, true) => run_parallel!(4, MODE_PAIR_PREBUILT_ALT),
+                        (5, 0, false, true) => run_parallel!(5, MODE_PAIR_PREBUILT_ALT),
+                        (6, 0, false, true) => run_parallel!(6, MODE_PAIR_PREBUILT_ALT),
+                        (7, 0, false, true) => run_parallel!(7, MODE_PAIR_PREBUILT_ALT),
+                        (4, 0, false, false) => run_parallel!(4, MODE_PAIR_ALT),
+                        (5, 0, false, false) => run_parallel!(5, MODE_PAIR_ALT),
+                        (6, 0, false, false) => run_parallel!(6, MODE_PAIR_ALT),
+                        (7, 0, false, false) => run_parallel!(7, MODE_PAIR_ALT),
+                        (8, 0, false, _) => run_parallel!(8, MODE_PAIR_ALT),
+                        (9, 0, false, _) => run_parallel!(9, MODE_PAIR_ALT),
+                        (10, 0, false, _) => run_parallel!(10, MODE_PAIR_ALT),
+                        (6, 0, true, _) => run_parallel!(6, MODE_FACTORED_ALT),
+                        (7, 0, true, _) => run_parallel!(7, MODE_FACTORED_ALT),
+                        (8, 0, true, _) => run_parallel!(8, MODE_FACTORED_ALT),
+                        (9, 0, true, _) => run_parallel!(9, MODE_FACTORED_ALT),
+                        (10, 0, true, _) => run_parallel!(10, MODE_FACTORED_ALT),
+                        (11, 0, true, _) => run_parallel!(11, MODE_FACTORED_ALT),
+                        (12, 0, true, _) => run_parallel!(12, MODE_FACTORED_ALT),
+                        _ => run_parallel!(0, MODE_DYNAMIC),
+                    }
+                }
+            }
+        }
+
+        self.last_deep_ms = deep_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if calibrate_split && self.aborting.load(Ordering::Relaxed) == 0 {
+            match decide_split_calibration(&mut cal_cone_ns, &mut cal_split_ns) {
+                Some(true) => {
+                    self.la_cfg.use_split_lookahead = 1;
+                    self.auto_split_state = 2;
+                }
+                Some(false) => {
+                    self.auto_split_state = 2;
+                    // Release probe split cache pages immediately when cone wins.
+                    self.split_cache = SplitCache::new(self.cfg.split_cache_bits);
+                }
+                None => {
+                    self.auto_split_retries += 1;
+                    if self.auto_split_retries >= 2 {
+                        self.auto_split_state = 2;
+                        self.split_cache = SplitCache::new(self.cfg.split_cache_bits);
+                    }
+                }
             }
         }
 
@@ -1057,15 +1340,27 @@ fn fetch_successors(
         (CandSrc::LevelBuf(len), len)
     } else {
         let pt = tables.pair.as_ref().expect("pair tables");
-        let t = pt.table_for(
-            row1,
-            row2,
-            &tables.rule_eval,
-            &tables.row_order,
-            &mut worker.build_scratch,
-            memusage,
-        );
-        let entries = pt.bucket_entries(t, row3);
+        let t = if pt.is_prebuilt_fast() {
+            pt.table_for_p::<0, true>(
+                row1,
+                row2,
+                &tables.rule_eval,
+                &tables.row_order,
+                &mut worker.build_scratch,
+                memusage,
+            )
+        } else {
+            pt.table_for(
+                row1,
+                row2,
+                &tables.rule_eval,
+                &tables.row_order,
+                &mut worker.build_scratch,
+                memusage,
+            )
+        };
+        // SAFETY: `t` came from `pt.table_for*` and `row3 < (1 << tables.width)`.
+        let entries = unsafe { pt.bucket_entries(t, row3) };
         match entries {
             PairEntries::U8(s) => (CandSrc::ArenaU8(s.as_ptr(), s.len()), s.len()),
             PairEntries::U16(s) => (CandSrc::ArenaU16(s.as_ptr(), s.len()), s.len()),
@@ -1084,24 +1379,41 @@ fn fetch_successors_mode<const W: usize, const MODE: u8>(
     row3: usize,
     level: usize,
 ) -> (CandSrc, usize) {
-    if MODE == MODE_PAIR {
+    if MODE == MODE_PAIR
+        || MODE == MODE_PAIR_PREBUILT
+        || MODE == MODE_PAIR_ALT
+        || MODE == MODE_PAIR_PREBUILT_ALT
+    {
         let pt = tables.pair.as_ref().expect("pair tables");
-        let t = pt.table_for_w::<W>(
-            row1,
-            row2,
-            &tables.rule_eval,
-            &tables.row_order,
-            &mut worker.build_scratch,
-            memusage,
-        );
+        let t = if MODE == MODE_PAIR_PREBUILT || MODE == MODE_PAIR_PREBUILT_ALT {
+            pt.table_for_p::<W, true>(
+                row1,
+                row2,
+                &tables.rule_eval,
+                &tables.row_order,
+                &mut worker.build_scratch,
+                memusage,
+            )
+        } else {
+            pt.table_for_w::<W>(
+                row1,
+                row2,
+                &tables.rule_eval,
+                &tables.row_order,
+                &mut worker.build_scratch,
+                memusage,
+            )
+        };
         if W <= U8_MAX_WIDTH {
-            let slice = pt.bucket_entries_u8_w::<W>(t, row3);
+            // SAFETY: `t` came from `pt.table_for_*::<W>` and `row3 < (1 << W)`.
+            let slice = unsafe { pt.bucket_entries_u8_w::<W>(t, row3) };
             (CandSrc::ArenaU8(slice.as_ptr(), slice.len()), slice.len())
         } else {
-            let slice = pt.bucket_entries_u16_w::<W>(t, row3);
+            // SAFETY: `t` came from `pt.table_for_*::<W>` and `row3 < (1 << W)`.
+            let slice = unsafe { pt.bucket_entries_u16_w::<W>(t, row3) };
             (CandSrc::ArenaU16(slice.as_ptr(), slice.len()), slice.len())
         }
-    } else if MODE == MODE_FACTORED || MODE == MODE_SPLIT {
+    } else if MODE == MODE_FACTORED || MODE == MODE_SPLIT || MODE == MODE_FACTORED_ALT {
         let fac = tables.factored.as_ref().expect("factored tables");
         let t = fac.table_ref_w::<W>(row1, row2);
         let buf = worker.level_decode_buf(level);
@@ -1124,10 +1436,29 @@ fn look_ahead_mode<const W: usize, const MODE: u8>(
     path_rows: &[Row],
     cand_row: usize,
     row_phase: usize,
+    has_more_siblings: bool,
 ) -> bool {
-    if MODE == MODE_PAIR {
-        look_ahead_pair_w::<W>(
-            tables, phases, worker, memusage, path_rows, cand_row, row_phase,
+    if MODE == MODE_PAIR_PREBUILT {
+        look_ahead_pair_w::<W, true>(
+            tables,
+            phases,
+            worker,
+            memusage,
+            path_rows,
+            cand_row,
+            row_phase,
+            has_more_siblings,
+        )
+    } else if MODE == MODE_PAIR {
+        look_ahead_pair_w::<W, false>(
+            tables,
+            phases,
+            worker,
+            memusage,
+            path_rows,
+            cand_row,
+            row_phase,
+            has_more_siblings,
         )
     } else if MODE == MODE_FACTORED {
         look_ahead_factored_w::<W>(
@@ -1143,7 +1474,170 @@ fn look_ahead_mode<const W: usize, const MODE: u8>(
             path_rows,
             cand_row,
             row_phase,
+            has_more_siblings,
         )
+    } else if MODE == MODE_PAIR_PREBUILT_ALT {
+        if la_cfg.use_cache {
+            #[cfg(not(feature = "la-verify"))]
+            {
+                look_ahead_cached::<W, true, false>(
+                    tables,
+                    phases,
+                    la_cfg,
+                    split_cache,
+                    worker,
+                    memusage,
+                    path_rows,
+                    cand_row,
+                    row_phase,
+                )
+            }
+            #[cfg(feature = "la-verify")]
+            {
+                look_ahead(
+                    tables,
+                    phases,
+                    la_cfg,
+                    split_cache,
+                    worker,
+                    memusage,
+                    path_rows,
+                    cand_row,
+                    row_phase,
+                )
+            }
+        } else if la_cfg.lookahead_depth == 3 {
+            look_ahead(
+                tables,
+                phases,
+                la_cfg,
+                split_cache,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+            )
+        } else {
+            look_ahead_cone_depth_w::<W, true, false>(
+                la_cfg.lookahead_depth,
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+            )
+        }
+    } else if MODE == MODE_PAIR_ALT {
+        if la_cfg.use_cache {
+            #[cfg(not(feature = "la-verify"))]
+            {
+                look_ahead_cached::<W, false, false>(
+                    tables,
+                    phases,
+                    la_cfg,
+                    split_cache,
+                    worker,
+                    memusage,
+                    path_rows,
+                    cand_row,
+                    row_phase,
+                )
+            }
+            #[cfg(feature = "la-verify")]
+            {
+                look_ahead(
+                    tables,
+                    phases,
+                    la_cfg,
+                    split_cache,
+                    worker,
+                    memusage,
+                    path_rows,
+                    cand_row,
+                    row_phase,
+                )
+            }
+        } else if la_cfg.lookahead_depth == 3 {
+            look_ahead(
+                tables,
+                phases,
+                la_cfg,
+                split_cache,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+            )
+        } else {
+            look_ahead_cone_depth_w::<W, false, false>(
+                la_cfg.lookahead_depth,
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+            )
+        }
+    } else if MODE == MODE_FACTORED_ALT {
+        if la_cfg.use_cache {
+            #[cfg(not(feature = "la-verify"))]
+            {
+                look_ahead_cached::<W, false, true>(
+                    tables,
+                    phases,
+                    la_cfg,
+                    split_cache,
+                    worker,
+                    memusage,
+                    path_rows,
+                    cand_row,
+                    row_phase,
+                )
+            }
+            #[cfg(feature = "la-verify")]
+            {
+                look_ahead(
+                    tables,
+                    phases,
+                    la_cfg,
+                    split_cache,
+                    worker,
+                    memusage,
+                    path_rows,
+                    cand_row,
+                    row_phase,
+                )
+            }
+        } else if la_cfg.lookahead_depth == 3 {
+            look_ahead(
+                tables,
+                phases,
+                la_cfg,
+                split_cache,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+            )
+        } else {
+            look_ahead_cone_depth_w::<W, false, true>(
+                la_cfg.lookahead_depth,
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+            )
+        }
     } else {
         look_ahead(
             tables,
@@ -1171,6 +1665,7 @@ fn look_ahead_dispatch(
     path_rows: &[Row],
     cand_row: usize,
     row_phase: usize,
+    has_more_siblings: bool,
 ) -> bool {
     if la_cfg.lookahead_depth == 3 && !la_cfg.use_cache {
         match (
@@ -1178,25 +1673,80 @@ fn look_ahead_dispatch(
             la_cfg.use_split_lookahead,
             tables.use_factored,
         ) {
-            (4, 0, false) => look_ahead_pair_w::<4>(
+            (4, 0, false) => look_ahead_pair_w::<4, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (5, 0, false) => look_ahead_pair_w::<5, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (6, 0, false) => look_ahead_pair_w::<6, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (7, 0, false) => look_ahead_pair_w::<7, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (8, 0, false) => look_ahead_pair_w::<8, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (9, 0, false) => look_ahead_pair_w::<9, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (10, 0, false) => look_ahead_pair_w::<10, false>(
+                tables,
+                phases,
+                worker,
+                memusage,
+                path_rows,
+                cand_row,
+                row_phase,
+                has_more_siblings,
+            ),
+            (6, 0, true) => look_ahead_factored_w::<6>(
                 tables, phases, worker, memusage, path_rows, cand_row, row_phase,
             ),
-            (5, 0, false) => look_ahead_pair_w::<5>(
-                tables, phases, worker, memusage, path_rows, cand_row, row_phase,
-            ),
-            (6, 0, false) => look_ahead_pair_w::<6>(
-                tables, phases, worker, memusage, path_rows, cand_row, row_phase,
-            ),
-            (7, 0, false) => look_ahead_pair_w::<7>(
-                tables, phases, worker, memusage, path_rows, cand_row, row_phase,
-            ),
-            (8, 0, false) => look_ahead_pair_w::<8>(
-                tables, phases, worker, memusage, path_rows, cand_row, row_phase,
-            ),
-            (9, 0, false) => look_ahead_pair_w::<9>(
-                tables, phases, worker, memusage, path_rows, cand_row, row_phase,
-            ),
-            (10, 0, false) => look_ahead_pair_w::<10>(
+            (7, 0, true) => look_ahead_factored_w::<7>(
                 tables, phases, worker, memusage, path_rows, cand_row, row_phase,
             ),
             (8, 0, true) => look_ahead_factored_w::<8>(
@@ -1223,6 +1773,7 @@ fn look_ahead_dispatch(
                 path_rows,
                 cand_row,
                 row_phase,
+                has_more_siblings,
             ),
             (11, 1, _) => look_ahead_split_w::<11>(
                 tables,
@@ -1233,6 +1784,7 @@ fn look_ahead_dispatch(
                 path_rows,
                 cand_row,
                 row_phase,
+                has_more_siblings,
             ),
             (12, 1, _) => look_ahead_split_w::<12>(
                 tables,
@@ -1243,6 +1795,7 @@ fn look_ahead_dispatch(
                 path_rows,
                 cand_row,
                 row_phase,
+                has_more_siblings,
             ),
             (13, 1, _) => look_ahead_split_w::<13>(
                 tables,
@@ -1253,6 +1806,7 @@ fn look_ahead_dispatch(
                 path_rows,
                 cand_row,
                 row_phase,
+                has_more_siblings,
             ),
             (14, 1, _) => look_ahead_split_w::<14>(
                 tables,
@@ -1263,6 +1817,7 @@ fn look_ahead_dispatch(
                 path_rows,
                 cand_row,
                 row_phase,
+                has_more_siblings,
             ),
             _ => look_ahead(
                 tables,
@@ -1337,7 +1892,8 @@ fn bfs_precompute_worker<const W: usize, const MODE: u8>(
         let base = j * pre_stride;
         debug_assert!(base + nc <= pre_res_atomic.len());
         for i in 0..nc {
-            let c = cand_src.get_elem_at(&worker.level_decode_bufs, curr_row, i);
+            // SAFETY: `i < nc` matches `cand_src`'s length.
+            let c = unsafe { cand_src.get_elem_at(&worker.level_decode_bufs, curr_row, i) };
             path_rows[curr_row] = c;
             let ok = look_ahead_mode::<W, MODE>(
                 tables,
@@ -1349,6 +1905,7 @@ fn bfs_precompute_worker<const W: usize, const MODE: u8>(
                 &path_rows,
                 curr_row,
                 row_phase,
+                i + 1 < nc,
             );
             // SAFETY: `j < n <= BFS_BATCH` and `i < nc <= decode_cap <= pre_stride`,
             // so `base + i < pre_res_atomic.len()`.
@@ -1399,7 +1956,10 @@ fn reload_extension(
 
         let target = path_rows[curr_row];
         let mut pos = 0usize;
-        while pos < len && src.get_elem_at(&worker.level_decode_bufs, curr_row, pos) != target {
+        // SAFETY: `pos < len` matches `src`'s length.
+        while pos < len
+            && unsafe { src.get_elem_at(&worker.level_decode_bufs, curr_row, pos) } != target
+        {
             pos += 1;
         }
         if pos == len {
@@ -1722,6 +2282,259 @@ fn deepen_parallel_worker<const W: usize, const MODE: u8>(
     drain_state.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// Compare per-node timings from an interleaved cone-vs-split calibration deepening using 5%
+/// trimmed means. Returns `Some(true)` only when split beats cone by more than 8%, `Some(false)`
+/// otherwise, or `None` if either bucket collected fewer than 16 clean samples.
+fn decide_split_calibration(cone_ns: &mut [u64], split_ns: &mut [u64]) -> Option<bool> {
+    if cone_ns.len() < 16 || split_ns.len() < 16 {
+        return None;
+    }
+    cone_ns.sort_unstable();
+    split_ns.sort_unstable();
+    let c_trim = (cone_ns.len() / 20).max(1);
+    let s_trim = (split_ns.len() / 20).max(1);
+    let c_slice = &cone_ns[c_trim..cone_ns.len() - c_trim];
+    let s_slice = &split_ns[s_trim..split_ns.len() - s_trim];
+    let c_sum: u128 = c_slice.iter().map(|&v| u128::from(v)).sum();
+    let s_sum: u128 = s_slice.iter().map(|&v| u128::from(v)).sum();
+    let c_n = c_slice.len() as u128;
+    let s_n = s_slice.len() as u128;
+    Some(s_sum * c_n * 100 < c_sum * s_n * 92)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn deepen_calibrate_single<const W: usize>(
+    queue: &mut Queue,
+    params: &[i32],
+    phases: &Phases,
+    tables: &Tables,
+    la_cfg: &LookaheadConfig,
+    split_cache: &SplitCache,
+    output: &Mutex<OutputState>,
+    longest: &AtomicI64,
+    aborting: &AtomicI32,
+    memusage: &AtomicI64,
+    worker: &mut WorkerScratch,
+    dfs_scratch: &mut DfsScratch,
+    q_head: Node,
+    active_len: usize,
+    next_rephase: Node,
+    base_depth: i64,
+    how_deep: usize,
+    early_exit: usize,
+    stop_flag: &AtomicBool,
+    cone_ns: &mut Vec<u64>,
+    split_ns: &mut Vec<u64>,
+) {
+    let ext_q_head = queue.ext_q_head as usize;
+    let mut any_passed = false;
+    let early_enabled = params[P_EARLYEXIT] != 0;
+    let warmup_end = active_len / 3;
+    for idx in 0..active_len {
+        if early_enabled && any_passed && (active_len - idx) < early_exit {
+            stop_flag.store(true, Ordering::Relaxed);
+        }
+        let j = q_head + idx as u32;
+        if !queue.is_empty_cell(j) {
+            let node_depth = base_depth + i64::from(j >= next_rephase);
+            let use_split = ((idx >> 2) & 1) != 0;
+            let t0 = if idx >= warmup_end {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let mut view = SingleQueueView { queue, ext_q_head };
+            let (survived, passed_full) = if use_split {
+                depth_first_core::<_, W, MODE_SPLIT>(
+                    &mut view,
+                    params,
+                    phases,
+                    tables,
+                    la_cfg,
+                    split_cache,
+                    output,
+                    longest,
+                    aborting,
+                    memusage,
+                    worker,
+                    dfs_scratch,
+                    j,
+                    idx,
+                    node_depth,
+                    how_deep,
+                    stop_flag,
+                )
+            } else {
+                depth_first_core::<_, W, MODE_FACTORED>(
+                    &mut view,
+                    params,
+                    phases,
+                    tables,
+                    la_cfg,
+                    split_cache,
+                    output,
+                    longest,
+                    aborting,
+                    memusage,
+                    worker,
+                    dfs_scratch,
+                    j,
+                    idx,
+                    node_depth,
+                    how_deep,
+                    stop_flag,
+                )
+            };
+            if let Some(start_t) = t0
+                && !stop_flag.load(Ordering::Relaxed)
+            {
+                let ns = start_t.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if use_split {
+                    split_ns.push(ns);
+                } else {
+                    cone_ns.push(ns);
+                }
+            }
+            if passed_full {
+                any_passed = true;
+            }
+            if !survived {
+                queue.make_empty(j);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn deepen_calibrate_parallel_worker<const W: usize>(
+    qv_ref: &ParallelQueueView<'_>,
+    params: &[i32],
+    phases: &Phases,
+    tables: &Tables,
+    la_cfg: &LookaheadConfig,
+    split_cache: &SplitCache,
+    output: &Mutex<OutputState>,
+    longest: &AtomicI64,
+    aborting: &AtomicI32,
+    memusage: &AtomicI64,
+    worker: &mut WorkerScratch,
+    dfs_scratch: &mut DfsScratch,
+    q_head: Node,
+    active_len: usize,
+    next_rephase: Node,
+    base_depth: i64,
+    how_deep: usize,
+    early_exit: usize,
+    cursor: &AtomicUsize,
+    stop_flag: &AtomicBool,
+    drain_state: &AtomicU64,
+    samples_out: &Mutex<(Vec<u64>, Vec<u64>)>,
+) {
+    let mut qv = qv_ref;
+    let mut local_passed = false;
+    let early_enabled = params[P_EARLYEXIT] != 0;
+    let warmup_end = active_len / 3;
+    let mut local_cone: Vec<u64> = Vec::new();
+    let mut local_split: Vec<u64> = Vec::new();
+    loop {
+        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+        if idx >= active_len {
+            break;
+        }
+        if early_enabled
+            && (active_len - idx) < early_exit
+            && (local_passed || (drain_state.load(Ordering::Acquire) >> 32) != 0)
+        {
+            stop_flag.store(true, Ordering::Relaxed);
+        }
+        let j = q_head + idx as u32;
+        if qv_ref.active_rows[idx].load(Ordering::Relaxed) != u16::MAX {
+            let node_depth = base_depth + i64::from(j >= next_rephase);
+            let use_split = ((idx >> 2) & 1) != 0;
+            let t0 = if idx >= warmup_end {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let (survived, passed_full) = if use_split {
+                depth_first_core::<_, W, MODE_SPLIT>(
+                    &mut qv,
+                    params,
+                    phases,
+                    tables,
+                    la_cfg,
+                    split_cache,
+                    output,
+                    longest,
+                    aborting,
+                    memusage,
+                    worker,
+                    dfs_scratch,
+                    j,
+                    idx,
+                    node_depth,
+                    how_deep,
+                    stop_flag,
+                )
+            } else {
+                depth_first_core::<_, W, MODE_FACTORED>(
+                    &mut qv,
+                    params,
+                    phases,
+                    tables,
+                    la_cfg,
+                    split_cache,
+                    output,
+                    longest,
+                    aborting,
+                    memusage,
+                    worker,
+                    dfs_scratch,
+                    j,
+                    idx,
+                    node_depth,
+                    how_deep,
+                    stop_flag,
+                )
+            };
+            if let Some(start_t) = t0
+                && !stop_flag.load(Ordering::Relaxed)
+            {
+                let ns = start_t.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if use_split {
+                    local_split.push(ns);
+                } else {
+                    local_cone.push(ns);
+                }
+            }
+            if passed_full {
+                if !local_passed {
+                    local_passed = true;
+                    drain_state.fetch_or(1u64 << 32, Ordering::AcqRel);
+                }
+                if early_enabled
+                    && active_len.saturating_sub(cursor.load(Ordering::Relaxed)) < early_exit
+                {
+                    stop_flag.store(true, Ordering::Relaxed);
+                }
+            }
+            if !survived {
+                qv_ref.active_rows[idx].store(u16::MAX, Ordering::Relaxed);
+            }
+        }
+    }
+    if !local_cone.is_empty() || !local_split.is_empty() {
+        let mut guard = samples_out.lock().expect("cal_samples mutex");
+        guard.0.extend_from_slice(&local_cone);
+        guard.1.extend_from_slice(&local_split);
+    }
+    drain_state.fetch_sub(1, Ordering::AcqRel);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
     q: &mut Q,
@@ -1826,6 +2639,13 @@ fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
         curr_row,
     );
     cand_src[curr_row] = src;
+    let mut cur_src = src;
+    let mut cur_buf_ptr =
+        if MODE == MODE_FACTORED || MODE == MODE_SPLIT || MODE == MODE_FACTORED_ALT {
+            worker.level_decode_bufs[curr_row].as_ptr()
+        } else {
+            std::ptr::null()
+        };
     let mut cur_idx = 0usize;
     let mut cur_len = len;
     frames[curr_row] = DfsFrame {
@@ -1851,6 +2671,12 @@ fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
             let f = unsafe { *frames.get_unchecked(curr_row) };
             cur_idx = usize::from(f.idx);
             cur_len = usize::from(f.len);
+            // SAFETY: `curr_row` is in `start_row..=max_row < cand_src.len()`.
+            cur_src = unsafe { *cand_src.get_unchecked(curr_row) };
+            if MODE == MODE_FACTORED || MODE == MODE_SPLIT || MODE == MODE_FACTORED_ALT {
+                // SAFETY: `curr_row < worker.level_decode_bufs.len()`.
+                cur_buf_ptr = unsafe { worker.level_decode_bufs.get_unchecked(curr_row).as_ptr() };
+            }
             continue;
         }
 
@@ -1858,25 +2684,26 @@ fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
         cur_idx = pos + 1;
         // SAFETY: `curr_row < frames.len()`, `pos < cur_len`.
         let cand_val = unsafe {
-            if MODE == MODE_PAIR {
+            if MODE == MODE_PAIR
+                || MODE == MODE_PAIR_PREBUILT
+                || MODE == MODE_PAIR_ALT
+                || MODE == MODE_PAIR_PREBUILT_ALT
+            {
                 if W <= U8_MAX_WIDTH {
-                    match *cand_src.get_unchecked(curr_row) {
+                    match cur_src {
                         CandSrc::ArenaU8(ptr, _) => u16::from(*ptr.add(pos)),
                         _ => std::hint::unreachable_unchecked(),
                     }
                 } else {
-                    match *cand_src.get_unchecked(curr_row) {
+                    match cur_src {
                         CandSrc::ArenaU16(ptr, _) => *ptr.add(pos),
                         _ => std::hint::unreachable_unchecked(),
                     }
                 }
-            } else if MODE == MODE_FACTORED || MODE == MODE_SPLIT {
-                *worker
-                    .level_decode_bufs
-                    .get_unchecked(curr_row)
-                    .get_unchecked(pos)
+            } else if MODE == MODE_FACTORED || MODE == MODE_SPLIT || MODE == MODE_FACTORED_ALT {
+                *cur_buf_ptr.add(pos)
             } else {
-                match *cand_src.get_unchecked(curr_row) {
+                match cur_src {
                     CandSrc::ArenaU8(ptr, _) => u16::from(*ptr.add(pos)),
                     CandSrc::ArenaU16(ptr, _) => *ptr.add(pos),
                     CandSrc::LevelBuf(_) => *worker
@@ -1901,6 +2728,7 @@ fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
             path_rows,
             curr_row,
             row_phase,
+            cur_idx < cur_len,
         ) {
             continue;
         }
@@ -2002,6 +2830,11 @@ fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
         // SAFETY: `curr_row <= max_row < stack_len`.
         unsafe {
             *cand_src.get_unchecked_mut(curr_row) = src;
+        }
+        cur_src = src;
+        if MODE == MODE_FACTORED || MODE == MODE_SPLIT || MODE == MODE_FACTORED_ALT {
+            // SAFETY: `curr_row < worker.level_decode_bufs.len()`.
+            cur_buf_ptr = unsafe { worker.level_decode_bufs.get_unchecked(curr_row).as_ptr() };
         }
         cur_idx = 0;
         cur_len = len;
@@ -2253,5 +3086,34 @@ impl DfsQueue for &ParallelQueueView<'_> {
             last_row,
             aborting,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decide_split_calibration;
+
+    #[test]
+    fn test_decide_split_calibration_trimmed_mean() {
+        let mut short_c = vec![100u64; 10];
+        let mut short_s = vec![50u64; 10];
+        assert_eq!(decide_split_calibration(&mut short_c, &mut short_s), None);
+
+        // Split 25% faster even with a single large outlier in split bucket -> chooses split.
+        let mut c = vec![1000u64; 20];
+        let mut s = vec![750u64; 20];
+        s[0] = 500_000;
+        assert_eq!(decide_split_calibration(&mut c, &mut s), Some(true));
+
+        // Split only 4% faster -> below 8% margin -> stays cone.
+        let mut c2 = vec![1000u64; 20];
+        let mut s2 = vec![960u64; 20];
+        assert_eq!(decide_split_calibration(&mut c2, &mut s2), Some(false));
+
+        // Cone faster even with an outlier in cone -> stays cone.
+        let mut c3 = vec![700u64; 20];
+        c3[19] = 900_000;
+        let mut s3 = vec![1000u64; 20];
+        assert_eq!(decide_split_calibration(&mut c3, &mut s3), Some(false));
     }
 }

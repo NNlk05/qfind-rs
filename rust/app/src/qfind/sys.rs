@@ -329,14 +329,33 @@ impl Drop for AlignedMmap {
     }
 }
 
+/// Marker trait for plain-old-data types where an all-zero byte pattern is a valid value
+/// and `size_of::<Self>() > 0`.
+///
+/// # Safety
+/// Implementors must be `Copy + Default`, non-ZST, and valid for any all-zero bit pattern.
+pub unsafe trait Zeroable: Copy + Default {}
+
+// SAFETY: Primitive integers and fixed-size arrays thereof are non-ZST and valid when all-zero.
+unsafe impl Zeroable for u8 {}
+// SAFETY: Primitive integer, non-ZST, valid when all-zero.
+unsafe impl Zeroable for u16 {}
+// SAFETY: Primitive integer, non-ZST, valid when all-zero.
+unsafe impl Zeroable for u32 {}
+// SAFETY: Primitive integer, non-ZST, valid when all-zero.
+unsafe impl Zeroable for u64 {}
+// SAFETY: Fixed array of `u64`, non-ZST, valid when all-zero.
+unsafe impl Zeroable for [u64; 4] {}
+
 /// Typed buffer backed by `AlignedMmap` (2 MiB hugepages on Linux for `>= 2 MiB`), falling back to `Vec<T>`.
 pub enum AlignedBuf<T> {
     Mmap { map: AlignedMmap, len: usize },
     Vec(Vec<T>),
 }
 
-impl<T: Copy + Default> AlignedBuf<T> {
+impl<T: Zeroable> AlignedBuf<T> {
     pub fn new_zeroed(len: usize) -> Self {
+        debug_assert!(std::mem::size_of::<T>() > 0);
         let byte_len = len.saturating_mul(std::mem::size_of::<T>());
         if byte_len >= HUGE_PAGE_SIZE
             && std::mem::align_of::<T>() <= 4096
@@ -349,6 +368,7 @@ impl<T: Copy + Default> AlignedBuf<T> {
     }
 
     pub fn new_zeroed_4k(len: usize) -> Self {
+        debug_assert!(std::mem::size_of::<T>() > 0);
         let byte_len = len.saturating_mul(std::mem::size_of::<T>());
         if byte_len >= 65_536
             && std::mem::align_of::<T>() <= 4096

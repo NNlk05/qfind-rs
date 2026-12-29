@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
 # Interleaved 4-class benchmark & perf stat harness comparing current/qfind.c (-DINNER_SPLIT)
-# against rust/app/target/release/qfind across search priority classes (a)-(d).
+# against rust/app/target/release/qfind across search priority classes (a)-(d) and a fair
+# deterministic / matched-flag / non-default-mode suite.
 #
 # Usage:
-#   ./tools/bench_classes.sh [--rounds N] [--class a|b|c|d|all] [--long] [--perf]
-#                            [--c-bin PATH] [--rust-bin PATH]
+#   ./tools/bench_classes.sh [--rounds N] [--class a|b|c|d|all] [--long|--fair] [--perf]
+#                            [--c-cc gcc|clang] [--c-bin PATH] [--rust-bin PATH]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-C_BIN="$ROOT/qfind"
+C_CC="gcc"
+C_BIN=""
 RUST_BIN="$ROOT/rust/app/target/release/qfind"
 ROUNDS=5
 CLASS_FILTER="all"
 USE_PERF=0
-USE_LONG=0
+SUITE="short"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) ROUNDS="$2"; shift 2 ;;
     --class) CLASS_FILTER="$2"; shift 2 ;;
-    --long) USE_LONG=1; shift ;;
+    --long) SUITE="long"; shift ;;
+    --fair) SUITE="fair"; shift ;;
     --perf) USE_PERF=1; shift ;;
+    --c-cc) C_CC="$2"; shift 2 ;;
     --c-bin) C_BIN="$2"; shift 2 ;;
     --rust-bin) RUST_BIN="$2"; shift 2 ;;
     -h|--help)
@@ -34,9 +38,47 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -z "$C_BIN" ]; then
+  if [ "$C_CC" = "gcc" ]; then
+    C_BIN="$ROOT/qfind"
+  else
+    C_BIN="/tmp/qfind_ref_${C_CC//[^a-zA-Z0-9_]/_}"
+  fi
+fi
+
+build_c_ref() {
+  local cc="$1"
+  local out="$2"
+  local arch os
+  arch="$(uname -m)"
+  os="$(uname -s)"
+  local -a flags=(-std=c11 -O3 -DINNER_SPLIT)
+  if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then
+    flags+=(-mcpu=native)
+  else
+    flags+=(-march=native)
+  fi
+  if [[ "$cc" == *clang* ]] && [ "$os" = "Darwin" ]; then
+    if command -v brew >/dev/null 2>&1 && brew --prefix libomp >/dev/null 2>&1; then
+      local omp_prefix
+      omp_prefix="$(brew --prefix libomp)"
+      flags+=(-Xpreprocessor -fopenmp "-I$omp_prefix/include" "-L$omp_prefix/lib" -lomp)
+    else
+      echo "Error: clang on macOS requires Homebrew libomp (brew install libomp)." >&2
+      exit 1
+    fi
+  else
+    flags+=(-fopenmp)
+  fi
+  echo "Building C reference binary ($cc): $out"
+  if ! "$cc" "${flags[@]}" -o "$out" "$ROOT/current/qfind.c"; then
+    echo "Error: failed to build C reference with $cc (on Linux, clang needs libomp-dev; try --c-cc gcc)." >&2
+    exit 1
+  fi
+}
+
 if [ ! -x "$C_BIN" ] || [ "$ROOT/current/qfind.c" -nt "$C_BIN" ] || [ "$ROOT/current/common.h" -nt "$C_BIN" ]; then
-  echo "Building C reference binary: $C_BIN"
-  gcc -std=c11 -fopenmp -march=native -O3 -DINNER_SPLIT -o "$C_BIN" "$ROOT/current/qfind.c"
+  build_c_ref "$C_CC" "$C_BIN"
 fi
 
 if [ ! -x "$RUST_BIN" ]; then
@@ -44,7 +86,7 @@ if [ ! -x "$RUST_BIN" ]; then
   exit 1
 fi
 
-exec python3 - "$C_BIN" "$RUST_BIN" "$ROUNDS" "$CLASS_FILTER" "$USE_PERF" "$USE_LONG" <<'PYEOF'
+exec python3 - "$C_BIN" "$RUST_BIN" "$ROUNDS" "$CLASS_FILTER" "$USE_PERF" "$SUITE" "$C_CC" <<'PYEOF'
 import math
 import os
 import re
@@ -54,9 +96,8 @@ import subprocess
 import sys
 import time
 
-c_bin, rust_bin, rounds_s, class_filter, use_perf_s, use_long_s = sys.argv[1:7]
+c_bin, rust_bin, rounds_s, class_filter, use_perf_s, suite, c_cc = sys.argv[1:8]
 rounds = int(rounds_s)
-use_long = int(use_long_s) != 0
 use_perf = int(use_perf_s) != 0 and shutil.which("perf") is not None
 if int(use_perf_s) != 0 and not use_perf:
     print("Note: `perf` not found on PATH; running wall-time + RSS benchmarks without hardware counters.", file=sys.stderr)
@@ -117,17 +158,52 @@ LONG_CASES = [
     ("d", "ld_c6_w10_fac_t4", "-r B3/S23 -v c/6 -w 10 -s odd -t 4 -q 12 -h 12", 7),
 ]
 
-CASES = LONG_CASES if use_long else SHORT_CASES
+# Fair suite (--fair):
+#   det_t1     : deterministic -t 1 fixed-work comparisons (identical search trees except w=9 auto-factored)
+#   matched_mt : apples-to-apples multi-threaded table-mode comparisons (explicit --tables factored vs auto)
+#   non_default: --lookahead-depth 1/2, -c lookahead cache, and --lookahead-method hybrid
+FAIR_CASES = [
+    ("det_t1", "f_c5_w8_odd_t1", "-r B3/S23 -v c/5 -w 8 -s odd -f 1 -t 1", 0),
+    ("det_t1", "f_c6_w7_even_t1", "-r B3/S23 -v c/6 -w 7 -s even -f 1 -t 1", 0),
+    ("det_t1", "f_c7_w6_odd_t1", "-r B3/S23 -v c/7 -w 6 -s odd -f 1 -t 1", 0),
+    ("det_t1", "f_c4_w7_odd_t1", "-r B3/S23 -v c/4 -w 7 -s odd -t 1", 0),
+    ("det_t1", "f_c5_w9_even_t1", "-r B3/S23 -v c/5 -w 9 -s even -t 1 -q 11 -h 11", 4),
+    ("det_t1", "f_b2a_c5_w11_t1", "-r B2-a/S12 -v c/5 -w 11 -s even -t 1 -q 12 -h 12", 0),
+    ("det_t1", "f_c6_w10_odd_t1", "-r B3/S23 -v c/6 -w 10 -s odd -t 1 -q 11 -h 11", 4),
+    ("det_t1", "f_c7_w10_odd_t1", "-r B3/S23 -v c/7 -w 10 -s odd -t 1 -q 10 -h 10", 4),
+    ("det_t1", "f_c7_w11_even_t1", "-r B3/S23 -v c/7 -w 11 -s even -t 1 -q 10 -h 10", 3),
+    ("det_t1", "f_c7_w12_even_t1", "-r B3/S23 -v c/7 -w 12 -s even -t 1 -q 10 -h 10", 3),
+    ("det_t1", "f_c5_w12_even_t1", "-r B3/S23 -v c/5 -w 12 -s even -t 1 -q 10 -h 10", 3),
+    ("matched_mt", "m_c5_w8_fac_t4", "-r B3/S23 -v c/5 -w 8 -s odd -f 1 -t 4 --tables factored", 0),
+    ("matched_mt", "m_c5_w8_auto_t4", "-r B3/S23 -v c/5 -w 8 -s odd -f 1 -t 4", 0),
+    ("non_default", "n_c4_w7_d1_t1", "-r B3/S23 -v c/4 -w 7 -s odd -t 1 --lookahead-depth 1", 0),
+    ("non_default", "n_c4_w7_d2_t1", "-r B3/S23 -v c/4 -w 7 -s odd -t 1 --lookahead-depth 2", 0),
+    ("non_default", "n_c5_w8_d2_t1", "-r B3/S23 -v c/5 -w 8 -s odd -f 1 -t 1 --lookahead-depth 2", 0),
+    ("non_default", "n_c5_w8_c18_t1", "-r B3/S23 -v c/5 -w 8 -s odd -f 1 -t 1 -c 18", 0),
+    ("non_default", "n_c6_w7_c18_t1", "-r B3/S23 -v c/6 -w 7 -s even -f 1 -t 1 -c 18", 0),
+    ("non_default", "n_c7_w10_hyb_t4", "-r B3/S23 -v c/7 -w 10 -s odd -t 4 -q 10 -h 10 --lookahead-method hybrid", 4),
+]
+
+if suite == "long":
+    CASES = LONG_CASES
+    GROUP_ORDER = ("a", "b", "c", "d")
+elif suite == "fair":
+    CASES = FAIR_CASES
+    GROUP_ORDER = ("det_t1", "matched_mt", "non_default")
+else:
+    CASES = SHORT_CASES
+    GROUP_ORDER = ("a", "b", "c", "d")
 
 selected = [c for c in CASES if class_filter == "all" or c[0] == class_filter]
 if not selected:
-    print(f"No cases matched --class {class_filter}", file=sys.stderr)
+    print(f"No cases matched --class {class_filter} in suite '{suite}'", file=sys.stderr)
     sys.exit(2)
 
 PERF_EVENTS = "instructions,cycles,branches,branch-misses,L1-dcache-load-misses,L1-icache-load-misses,LLC-load-misses"
 PEAK_RE = re.compile(r"peak\s+(\d+)\)")
 SHIPS_RE = re.compile(r"(\d+)\s+spaceships?\s+found|No spaceships found")
 DEPTH_RE = re.compile(r"Maximum depth reached:\s*(\d+)")
+PROG_RE = re.compile(r"(Queue full, depth\s+\d+, deepening\s+\d+,\s+\S+\s+->\s+\S+)")
 
 def run_once(binary, args_str, stop_deeps):
     cmd = [binary] + args_str.split()
@@ -137,6 +213,7 @@ def run_once(binary, args_str, stop_deeps):
     peak_mb = 0
     ships = None
     max_depth = None
+    progs = []
     for line in p.stdout:
         m_peak = PEAK_RE.search(line)
         if m_peak:
@@ -147,6 +224,9 @@ def run_once(binary, args_str, stop_deeps):
         m_depth = DEPTH_RE.search(line)
         if m_depth:
             max_depth = int(m_depth.group(1))
+        m_prog = PROG_RE.search(line)
+        if m_prog:
+            progs.append(m_prog.group(1))
         if "Queue full" in line:
             deeps += 1
             if stop_deeps > 0 and deeps >= stop_deeps:
@@ -156,7 +236,7 @@ def run_once(binary, args_str, stop_deeps):
     dt = time.monotonic() - t0
     if stop_deeps == 0 and p.returncode != 0:
         raise RuntimeError(f"{binary} {args_str} failed (rc={p.returncode}): {err}")
-    return dt, peak_mb, ships, max_depth
+    return dt, peak_mb, ships, max_depth, progs
 
 def run_perf_insns(binary, args_str, stop_deeps):
     if not use_perf or stop_deeps > 0:
@@ -182,8 +262,7 @@ def median_iqr(xs):
     q3 = statistics.median(s[-mid:])
     return med, q3 - q1
 
-suite = "long" if use_long else "short"
-print(f"Interleaved 4-class benchmark ({suite}): rounds={rounds}, class={class_filter}, perf={use_perf}")
+print(f"Interleaved benchmark ({suite}): rounds={rounds}, class={class_filter}, c_cc={c_cc}, perf={use_perf}")
 print(f"  C   : {c_bin}")
 print(f"  Rust: {rust_bin}")
 print()
@@ -198,31 +277,48 @@ for cls, name, args_str, stop_deeps in selected:
     c_times, r_times = [], []
     c_peak = r_peak = 0
     c_check = r_check = None
+    c_progs = r_progs = None
     for r in range(rounds):
         order = [("C", c_bin), ("R", rust_bin)] if (r % 2 == 0) else [("R", rust_bin), ("C", c_bin)]
         for tag, binary in order:
-            dt, pk, ships, mdepth = run_once(binary, args_str, stop_deeps)
+            dt, pk, ships, mdepth, progs = run_once(binary, args_str, stop_deeps)
             if tag == "C":
                 c_times.append(dt)
                 c_peak = max(c_peak, pk)
                 c_check = (ships, mdepth)
+                c_progs = progs
             else:
                 r_times.append(dt)
                 r_peak = max(r_peak, pk)
                 r_check = (ships, mdepth)
+                r_progs = progs
 
     c_med, c_iqr = median_iqr(c_times)
     r_med, r_iqr = median_iqr(r_times)
     delta_pct = ((r_med - c_med) / c_med) * 100.0 if c_med > 0 else 0.0
     class_ratios.setdefault(cls, []).append(r_med / c_med if c_med > 0 else 1.0)
 
+    is_t1 = "-t 1" in args_str
+    is_t1_same_order = is_t1 and ("-w 9" not in args_str)
+    has_found_cap = " -f " in f" {args_str} "
     if stop_deeps == 0:
-        ok = (c_check[0] == r_check[0])
+        if is_t1 or has_found_cap:
+            ok = (c_check[0] == r_check[0]) and (not is_t1_same_order or c_check[1] == r_check[1])
+        else:
+            # Multi-threaded searches without -f can print slightly different numbers of duplicate
+            # ship variants during parallel deepening in both C and Rust; verify found-vs-none parity.
+            ok = (bool(c_check[0]) == bool(r_check[0]))
         if not ok:
             mismatches += 1
-        chk = f"ships={r_check[0]} depth={r_check[1]}" + ("" if ok else f" MISMATCH(C={c_check[0]})")
+        chk = f"ships={r_check[0]} depth={r_check[1]}" + ("" if ok else f" MISMATCH(C={c_check})")
     else:
-        chk = f"fixed {stop_deeps} deep"
+        if is_t1_same_order and c_progs != r_progs:
+            mismatches += 1
+            chk = f"fixed {stop_deeps} deep PROG_MISMATCH"
+        elif is_t1_same_order:
+            chk = f"fixed {stop_deeps} deep (exact)"
+        else:
+            chk = f"fixed {stop_deeps} deep"
 
     if use_perf and stop_deeps == 0:
         ci = run_perf_insns(c_bin, args_str, stop_deeps)
@@ -238,14 +334,14 @@ for cls, name, args_str, stop_deeps in selected:
     )
 
 print()
-print("Geometric-mean Rust/C ratio by class (< 1.00 = Rust faster):")
-for cls in ("a", "b", "c", "d"):
+print("Geometric-mean Rust/C ratio by group (< 1.00 = Rust faster):")
+for cls in GROUP_ORDER:
     if cls in class_ratios:
         vals = class_ratios[cls]
         gm = math.exp(sum(math.log(v) for v in vals) / len(vals))
-        print(f"  Class ({cls}): {gm:.3f}x ({(gm - 1.0) * 100.0:+.1f}%) over {len(vals)} cases")
+        print(f"  Group ({cls}): {gm:.3f}x ({(gm - 1.0) * 100.0:+.1f}%) over {len(vals)} cases")
 
 if mismatches > 0:
-    print(f"ERROR: {mismatches} ship-count mismatch(es) detected!", file=sys.stderr)
+    print(f"ERROR: {mismatches} parity mismatch(es) detected!", file=sys.stderr)
     sys.exit(1)
 PYEOF

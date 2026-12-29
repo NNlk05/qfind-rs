@@ -423,3 +423,167 @@ Re-evaluated the global dense `r22_bits` table for long-running searches (where 
 - `--features la-verify`: **19/19** differential lookahead oracle sweeps across `W = 4..=14` (pair, factored, split, `-t 1` and `-t 4`) passed with **0 mismatches**, followed by clean production `--release` rebuild [verified].
 - `rust-anything app replay`: **341/341 passed** [verified].
 - Untouched reference directories (`current/`, `original-2.4b/`, `original-with-readouts/`, `experiments/`): **0 modifications** [verified].
+
+---
+
+## 14. Post-Audit Hardening, Deduplication, Auto-Selection, and Non-Default Mode Acceleration
+
+Addressed the correctness/soundness, code-structure, auto-selection, non-default-mode, and benchmark-methodology issues raised in an independent review of commit `47f8d89`:
+
+### 14.1 Soundness, race fix, and oracle hardening
+
+- **`unsafe` API boundaries (`rust/app/src/qfind/tables.rs`, `lookahead.rs`, `search.rs`, `sys.rs`, `queue.rs`):**
+  - Changed unchecked helpers that were previously exposed as safe `fn`s (`ZeroedAtomicPtrArray::{get_unchecked, load_prebuilt_unchecked}`, `ZeroedAtomicU64Array::get_unchecked`, `SplitCacheTable::{meta_unchecked, set_unchecked}`, `CandSrc::get_elem_at`, and all raw-pointer `PairTables` dereference methods) to `unsafe fn` with `# Safety` contracts, and masked table indices inside safe `PairTables::{table_for*, table_mask_for_w}`.
+  - Added `pub unsafe trait Zeroable: Copy + Default` in `sys.rs` to constrain `AlignedBuf<T>` and `try_alloc_zeroed_vec<T>` instead of allowing arbitrary `Copy + Default` types to be zero-initialized.
+  - Fixed a latent `W = 8` concurrency race in `PairTables::build_table`: removed a premature `pair_table[row12].store(..., Release)` that published the pointer before `pair_masks` was populated, switched the pre-lock check load to `Ordering::Acquire`, and removed an unreachable duplicate chunk path.
+  - Verified every `unsafe` block and `unsafe impl` in `rust/app/src/` carries a `// SAFETY:` comment.
+- **Strengthened `la-verify` differential oracle (`rust/app/src/qfind/lookahead.rs`, `tables.rs`):**
+  - Replaced the cached reference check with an uncached `look_ahead_reference_oracle` that never consults `WorkerScratch::cache`, covers `lookahead_depth = 1, 2, 3`, and checks every call across `pair`, `factored`, `split`, `hybrid`, and `-c`.
+  - Added ground-truth table cross-checks (`PairTables::verify_built_table`, `FactoredTables::verify_tables`) under `#[cfg(feature = "la-verify")]` that validate `pair_masks`, `bucket_mask_u64`, `bucket_entries`, `ov_masks`, `r22_bits{,64}`, `fac.rows`, and `fac.has_row` directly against `RuleEval::evolve_row`.
+- **Documentation fix (`AGENTS.md`):** Corrected the CLI note where `-d <prefix>` (dump filename prefix) was previously misdescribed as a DFS deepening step (`-i <N>` is the minimum deepening increment).
+
+### 14.2 Kernel deduplication, zero-memset level caches, and non-default modes
+
+- **Unified generic and width-specialized kernels (`rust/app/src/qfind/lookahead.rs`, `tables.rs`):**
+  - Parameterized `PairTables::*_w`, `FactoredTables::*_w`, `look_ahead_fast_{pair,factored}_w`, `look_ahead_c3_{pair,factored}_w`, `split_build_w`, `split_half_set_w`, and `SplitCache::*_w` on `const W: usize` (using `W == 0` for the runtime-width fallback via `eff_w::<W>`), plus `const DEPTH: u8` and `const BUDGETED: bool`. Deleted all duplicated non-`_w` kernels (`lookahead.rs`: `5,460 -> 5,197` lines net while adding the new `depth 1/2`, `-c`, `hybrid`, and oracle paths).
+- **Eliminated per-level `memset`/`bzero` resets (`rust/app/src/qfind/lookahead.rs`):**
+  - Removed `LookaheadLevel::{tables22_fac, tables23_fac}` (half-pairs are computed in 2 ALU ops from hoisted shifted base rows).
+  - Replaced per-level `clear()`/`resize()` zeroing on `tables22_pair`, `tables23_pair`, `done_i13`, `u33_nonempty_h`, and `u33_nonempty_l` with `init_i12` / `init_i13` high-water marks initialized lazily per `i12`/`i13` slot.
+- **Accelerated non-default modes (`--lookahead-depth 1|2`, `-c`, `--lookahead-method hybrid`):**
+  - `depth == 1` skips `list13`/`table23` and runs directly on `pair_masks` (`mask11 & t22_mask`) or factorized `r11_{l,h}_bits & p22{l,h}_ov`.
+  - `depth == 2` reuses cached per-`i12` alive/dead marks (`done_i13`) with direct `has_row` / `ov_masks` checks.
+  - `-c` (`look_ahead_cached`) caches level-invariant `id12`/`id13`/`rows_key`/`table11`, probes without copying successor lists (`Tables::successor_id_and_nonempty`), and dispatches cache misses into the fast depth-3 kernels instead of the unoptimized reference loop.
+  - `hybrid` executes inside the fast `U33`/bit-parallel cone (`BUDGETED = true`) and falls back to `look_ahead_split_inner_w` on budget exhaustion.
+
+### 14.3 Auto-selection and split-cache scaling (`params.rs`, `search.rs`)
+
+- **Auto factored tables at `W >= 9` for `-t 1`:** Lowered the single-threaded auto-factored threshold from `W >= 10` to `W >= 9` (`W = 8` at `-t 1` stays on `pair` to preserve exact `regress-01` ordering and narrow `c/6 w8 -t 1` speed). At `W = 9 -t 1`, factored tables cut `c/5 w9 even` time by `87.3%` (`1.81 s -> 0.23 s`) and RSS from `185 MB` to `14 MB` (list order differs from C `pair` at `W = 9`; search remains exhaustive).
+- **Auto split for `W >= 11` at low speeds (`< c/6`) + width-scaled default `SplitCache`:**
+  - Restored automatic `split` selection for `W >= 11` when `period > 6 * offset` (`SPLIT_AUTO_WIDTH_SLOW = 11`).
+  - When `--split-cache-bits` is omitted in the `W = 10..=11` transition band, defaults now scale to `19` (`144 MB`) at `W = 10` and `20` (`288 MB`) at `W = 11`, keeping `22` (`1152 MB`) at `W >= 12` (and `< 10` for exact CLI snapshot compatibility).
+- **Adaptive cone-vs-split calibration for boundary `W = 10..=11` (`rust/app/src/qfind/search.rs`):**
+  - For `--lookahead-method auto` searches that start in factored cone at `W = 10` (all speeds) or `W = 11` (`>= c/6`), once a search runs `>= 400 ms` with `last_deep_ms >= 150 ms` and `active_len >= 64` (and within `-m`), a single deepening interleaves 4-node blocks of `MODE_FACTORED` and `MODE_SPLIT`, warms `SplitCache` over the first third, and compares 5%-trimmed mean per-node times over the remaining two thirds.
+  - Switches to `split` only when split beats cone by `> 8%`; otherwise stays on `cone` and immediately drops/`munmap`s the probe `SplitCache`. Because both modes use the same factored candidate order and identical lookahead predicate, `-t 1` search trees and outputs remain identical.
+
+### 14.4 Benchmark methodology & results
+
+Added `--c-cc <gcc|clang>` and a `--fair` suite to `tools/bench_classes.sh` to separate:
+1. Deterministic `-t 1` fixed-work comparisons (verifying exact ship count, max depth, and progress lines where table mode matches C),
+2. Matched multi-threaded `--tables factored` vs default auto comparisons at `W = 8`, and
+3. Non-default modes (`depth 1/2`, `-c 18`, `hybrid`).
+
+> **Baseline caveat:** All numbers below were measured on a 4-core Linux `aarch64` host (Cortex-A76) against `gcc 12.2.0 -O3 -mcpu=native -fopenmp -DINNER_SPLIT` (`libomp-dev` is not installed on this host, so multi-threaded clang C could not be built locally). On macOS Apple Silicon, Apple clang + Homebrew `libomp` is typically 5–40% faster than GCC on `current/qfind.c`, so ratios versus clang on macOS will be smaller than the GCC ratios below.
+
+**`--fair` suite (`./tools/bench_classes.sh --fair --rounds 3`, vs `gcc`):**
+
+| Group | Case | C med (IQR) | Rust med (IQR) | Delta | Peak MB (C/R) | Parity / Notes |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `det_t1` | `f_c5_w8_odd_t1` | 5.47s (0.04) | 4.39s (0.04) | **−19.7%** | 28/20 | exact (`ships=0 depth=159`) |
+| `det_t1` | `f_c6_w7_even_t1` | 10.54s (0.09) | 7.67s (0.17) | **−27.3%** | 14/14 | exact (`ships=0 depth=323`) |
+| `det_t1` | `f_c7_w6_odd_t1` | 2.03s (0.05) | 1.20s (0.02) | **−40.9%** | 14/14 | exact (`ships=0 depth=208`) |
+| `det_t1` | `f_c4_w7_odd_t1` | 1.82s (0.02) | 1.13s (0.08) | **−38.0%** | 14/14 | exact (`ships=12 depth=341`) |
+| `det_t1` | `f_c5_w9_even_t1` | 1.81s (0.03) | 0.23s (0.01) | **−87.3%** | 185/14 | fixed 4 deep (Rust auto-factored) |
+| `det_t1` | `f_b2a_c5_w11_t1` | 27.83s (0.04) | 10.70s (1.03) | **−61.6%** | 15/336 | exact (`ships=0 depth=61`; auto-switched to split) |
+| `det_t1` | `f_c6_w10_odd_t1` | 10.34s (0.04) | 6.58s (0.02) | **−36.4%** | 14/153 | fixed 4 deep (exact) |
+| `det_t1` | `f_c7_w10_odd_t1` | 13.84s (0.19) | 8.20s (0.42) | **−40.8%** | 14/150 | fixed 4 deep (exact) |
+| `det_t1` | `f_c7_w11_even_t1` | 12.78s (0.01) | 4.10s (0.04) | **−67.9%** | 14/319 | fixed 3 deep (exact; auto-split `bits=20`) |
+| `det_t1` | `f_c7_w12_even_t1` | 16.37s (0.06) | 10.64s (0.03) | **−35.0%** | 984/1058 | fixed 3 deep (exact) |
+| `det_t1` | `f_c5_w12_even_t1` | 4.43s (0.04) | 2.79s (0.03) | **−37.1%** | 1116/1149 | fixed 3 deep (exact) |
+| `matched_mt` | `m_c5_w8_fac_t4` | 1.34s (0.01) | 0.98s (0.01) | **−26.4%** | 14/14 | explicit `--tables factored` on both |
+| `matched_mt` | `m_c5_w8_auto_t4` | 2.08s (1.23) | 1.02s (0.17) | **−51.0%** | 29/14 | default flags (C uses pair, Rust factored) |
+| `non_default` | `n_c4_w7_d1_t1` | 2.25s (0.08) | 1.16s (0.02) | **−48.6%** | 14/14 | exact (`--lookahead-depth 1`) |
+| `non_default` | `n_c4_w7_d2_t1` | 3.35s (1.39) | 1.17s (0.68) | **−65.0%** | 14/14 | exact (`--lookahead-depth 2`) |
+| `non_default` | `n_c5_w8_d2_t1` | 5.04s (0.94) | 3.72s (0.08) | **−26.1%** | 28/20 | exact (`--lookahead-depth 2`; was +1.3%) |
+| `non_default` | `n_c5_w8_c18_t1` | 8.49s (0.05) | 6.17s (0.04) | **−27.3%** | 44/36 | exact (`-c 18`; was −3.6%) |
+| `non_default` | `n_c6_w7_c18_t1` | 16.51s (0.21) | 12.12s (0.08) | **−26.6%** | 22/23 | exact (`-c 18`; was −1.3%) |
+| `non_default` | `n_c7_w10_hyb_t4` | 3.84s (0.32) | 2.28s (0.05) | **−40.5%** | 663/81 | fixed 4 deep (`hybrid`; was +20.1%) |
+
+- Group geomeans: `det_t1` **`0.502x` (−49.8%)** over 11 cases; `matched_mt` **`0.601x` (−39.9%)** over 2 cases; `non_default` **`0.590x` (−41.0%)** over 6 cases.
+
+**4-class short suite (`--rounds 5 --class all`, vs `gcc`) and steady-state long class (a) (`--long --class a --rounds 3`):**
+
+| Suite / Priority Class | Geomean Rust/C | Key changes vs Wave 4 |
+| :--- | :--- | :--- |
+| Short Class **(a)** (`< c/6`, `w = 10–12`) | `0.634x` (−36.6%) | `a_c7_w10_fac` −43.6%, `a_c7_w11_fac` −38.0% (auto-split `bits=20`), `a_c8_w10_fac` −38.0% |
+| Short Class **(b)** (`>= c/6`, `w = 5–8`) | `0.674x` (−32.6%) | Improved from `0.721x` (zero-memset level caches) |
+| Short Class **(c)** (`< c/6`, `w = 4–7`) | `0.586x` (−41.4%) | Improved from `0.610x` (`c_c10_w5_even_t4` −48.7%, `c_c8_w6_odd_t1` −41.6%, `c_c7_w6_odd_t1` −41.0%) |
+| Short Class **(d)** (`>= c/6`, `w = 10–12`) | `0.510x` (−49.0%) | Improved from `0.620x` (`d_c4_w10_spl_t4` −57.1% at `158 MB` vs `1063 MB` via `bits=19`) |
+| Long Class **(a)** (`--long`, 3 rounds) | `0.553x` (−44.7%) | `la_c7_w10_fac` −37.5% (`38.42 s` vs `61.47 s`, stayed cone on 4-core A76), `la_c7_w11_fac` −65.5% (`2.38 s` vs `6.88 s`), `la_c7_w12_spl` −37.3% (`13.78 s` vs `21.98 s`), `la_c8_w12_spl` −30.9% |
+
+### 14.5 Verification
+
+- `cargo fmt --check` and `cargo clippy --all-targets` (default and `--all-features`, `-D warnings`) on `rust/app` and `rust/qfind-pure-rs`: **0 warnings**.
+- `cargo test --manifest-path rust/app/Cargo.toml --all-targets`: **16/16 unit tests** + **341/341 `trycmd` cases** passed.
+- `rust-anything gate rust/qfind-pure-rs`: **667/667** C-ABI cases passed, `#![forbid(unsafe_code)]`.
+- `--features la-verify`: **35/35** differential lookahead oracle + ground-truth table cross-check runs (covering `W = 4..=14`, adaptive `W = 10..=11` calibration at `-t 1`/`-t 4`, auto `W = 9` factored, auto `W = 11 < c/6` split, `depth 1/2/3`, `-c 1`, `hybrid`, Hensel, forbidden rules, gutter, and waves) passed with **0 mismatches**, followed by clean production `--release` rebuild.
+- `rust-anything app replay`: **341/341 passed**.
+- Reference directories (`current/`, `original-2.4b/`, `original-with-readouts/`, `experiments/`): **0 modifications**.
+
+---
+
+## 15. Wave 5 Optimizations — Split/Pair Cache-Hierarchy Acceleration, W=7/W=8 Kronecker Bucket Masks, Auto-Selection Tuning, and Projection Experiments (`O29`–`O33`)
+
+Resumed the interrupted Wave 5 working tree, restored a compiling baseline (`bucket_entries_u8_nonempty_w7`), completed the split and pair-table tracks, benchmarked all four short-suite priority classes plus `--long` and `--fair`, and retired the factored level-wide projection track after measurement showed it was a net regression.
+
+### 15.1 Summary of changes
+
+- **O29 — Split lookahead (`lookahead.rs`):**
+  - `SplitCache`/`L0SplitTable` are keyed on `r11 = res(u11)` (halving the unique key space), with 16-bit `word_mask` metadata in `SplitMeta` bits 48..64, thread-local `L0SplitTable` (`L0_SPLIT_BITS = 9`, `512` entries per half), lazy per-level `SplitU33Cache`, `SplitU12Plan` `p22_ov`/`p22_any` pre-filters, and a 128-entry self-keyed `SplitSideCache` per half.
+  - `SplitSideCache` is now stored **per split level** (lazy `Vec<Option<Box<[SplitSideCache; 2]>>>`) so parent-level accumulated unions survive DFS child recursion; only genuine `(half_a, ctx)` changes reset `ready`.
+  - Parallel metadata+set prefetch: on an L0 miss, both 64-byte set lines are prefetched immediately alongside the metadata load (and the distance-4 prefetch slots in `split_compute_union_w`/`split_intersect_long_w` use the combined `prefetch_cache_idx`), overlapping the two previously serialized random misses. The seqlock remains Acquire/`fence(Release)`/Release on writers and Acquire/`fence(Acquire)`/re-check on readers (`aarch64`-sound).
+  - Deferred split-level list build: `split_build_w` computes only geometry/mask bases/context keys; `split_build_lists_w` decodes `list12`/`list13` bucket pointers only after a candidate passes `common != 0`, skipping decode on the ~85% of calls that exit at `common == 0`.
+  - Kept `L0_SPLIT_BITS = 9`; `10` was tried and rejected (no consistent win, 2× L0 footprint).
+- **O30 — Factored level-wide `valid11` projection (investigated, rejected):**
+  - Implemented and verified compact forward half-tables (`low_half_fwd`/`high_half_fwd`) plus exact level-wide candidate projection (`valid_cand_fac`, `unmerged_i12`/watermark bookkeeping, reuse thresholds) in an isolated copy. Differential `la-verify` passed, but release A/B showed a **6–9× slowdown** on `c/5 w9 cone` and timeouts on `c/7 w10/w11 cone` (even with reuse gating), because projecting dense reachable `r22` sets costs more than the baseline's sparse candidate-derived `U33`/`r22_pairs` queries. Reverted; no O30 code ships. The existing sparse `U33` cache path remains.
+- **O31 — Pair-table / low-width paths (`tables.rs`, `lookahead.rs`, `search.rs`):**
+  - Restored the missing `PairTables::bucket_entries_u8_nonempty_w7` helper and wired W=7 Kronecker bucket masks (`kronecker_bkmask_w7`) into table11 mask construction and the `l22` loops in `look_ahead_pair_built1_w`, `look_ahead_fast_pair_w`, and `look_ahead_c3_pair_w` via a shared `w7_bucket_mask` helper; skipped lazy `table22` builds when the direct Kronecker mask is available.
+  - Propagated `const PREBUILT` into `look_ahead_fast_pair_w`/`look_ahead_c3_pair_w` and gave `table_for_p::<W,true>` / `table_mask_only_p::<W,true>` mask-free fast paths for prebuilt `W <= 7` pair tables (single non-atomic load).
+  - Added W=8 Kronecker bucket-mask half-tables (`low_bkmask_w8`/`high_bkmask_w8`, `128 KiB` total, `kronecker_bkmask_w8`) and wired them into W=8 `mask11`/`mask22`/hit checks; added a W=8 per-level `t22_masks_pair` cache (`t22_ready` reset at `built1` init) and used prebuilt flat `W <= 5` bucket masks in additional pair-lookahead sites. Lazy `ext33` for W=6/7, W=6..8 level-wide projection, and a W=6 bucket-mask cache were implemented/evaluated in the worker copy and **rejected** after measured regressions; a c/3 level-wide `valid11_pair` projection is unsound because candidate is `row13`.
+  - Root-side: BFS precompute and `fetch_successors` now use `MODE_PAIR_PREBUILT`/`table_for_p::<0,true>` when `is_prebuilt_fast()`; added a `la-verify` cross-check for `bucket_entries_u8_nonempty_w7`.
+  - Non-default-mode acceleration (`lookahead.rs`, `search.rs`): added width+factored dispatch for depth 1/2 and hybrid budgeted cone (`look_ahead_cone_dispatch_w`/`look_ahead_cone_depth_w`/`look_ahead_pair_cone_w`) so those kernels use monomorphized widths instead of `W=0` dynamic loops; added `MODE_PAIR_ALT`/`MODE_FACTORED_ALT`/`MODE_PAIR_PREBUILT_ALT` search modes (original depth-3 modes untouched) so depth 1/2, cache, and hybrid reuse specialized successor/table dispatch; `look_ahead_cached` is generic over `<W, PREBUILT, FACTORED>`, uses a header-mask nonempty check with `id11 = (table_ptr << 16) | row`, and calls `look_ahead_pair_w` directly on pair cache misses.
+- **O32 — Startup, deferred prebuild, and parallel glue (`search.rs`, `tables.rs`, `queue.rs`, `sys.rs`):**
+  - Deferred parallel prebuild of `W = 6, 7` pair tables before the first deepening (`finish_prebuild_parallel`) and `MODE_PAIR_PREBUILT` dispatch in DFS/BFS; prebuilt half-row evolve/bucket-mask tables in `PairTables::init_half_masks`; dropped per-level `memset` via high-water marks; `Zeroable` marker bounds `try_alloc_zeroed_vec`/`AlignedBuf`.
+- **O33 — Auto-selection and cache sizing (`params.rs`, `search.rs`):**
+  - Auto-factored tables at `W >= 9` even at `-t 1` (and `W = 8` multi-threaded); auto-split lookahead from `W >= 12` at all speeds and `W >= 10` at low speeds (`period > 6*offset`), plus adaptive per-node cone-vs-split calibration for boundary `W = 10..=11` high-speed searches.
+  - Width-scaled default `split_cache_bits` when `--split-cache-bits` is not explicit: `W = 10|11 -> 19` (144 MB), `W = 12 -> 21` (576 MB, matching old 22-bit collision rate after r11 keying), otherwise `22` (1152 MB). Explicit `--split-cache-bits` is respected via `split_cache_bits_explicit`.
+
+### 15.2 Benchmark results (`./tools/bench_classes.sh`, vs `gcc -O3 -mcpu=native -fopenmp -DINNER_SPLIT`)
+
+**Short suite (`--rounds 5`, `< 1.00` = Rust faster, speedup = `1/ratio`):**
+
+| Priority Class | Wave 4 Post-Audit Geomean | Wave 5 Geomean (Speedup) | Key case medians |
+| :--- | ---: | ---: | :--- |
+| **(a)** `< c/6`, `w = 10–12` | `0.634x` (−36.6%) | **`0.553x` (−44.7%, +80.8% faster)** | `a_c7_w10_fac` −41.7%, `a_c7_w11_fac` −47.6%, `a_c7_w12_spl` −48.4% (`1.87s` vs `3.63s`), `a_c8_w10_fac` −32.4%, `a_c8_w12_spl` −51.7% (`1.96s` vs `4.06s`) |
+| **(b)** `>= c/6`, `w = 5–8` | `0.674x` (−32.6%) | **`0.555x` (−44.5%, +80.2% faster)** | `b_c2_w7_odd_t1` −22.0%, `b_c3_w6_even_t1` −39.6%, `b_c3_w7_odd_t4` −57.4%, `b_c4_w7_odd_t4` −47.9%, `b_c5_w8_odd_t4` −54.8%, `b_2c5_w6_odd_t1` −38.4%, `b_c6_w7_even_t4` −44.3% |
+| **(c)** `< c/6`, `w = 4–7` | `0.586x` (−41.4%) | **`0.560x` (−44.0%, +78.6% faster)** | `c_c7_w6_odd_t1` −44.7%, `c_2c7_w6_even_t1` −47.7%, `c_c7_w7_even_t4` −37.3%, `c_c8_w6_odd_t1` −44.4%, `c_c10_w4_even_t4` −33.5%, `c_c10_w5_even_t4` −53.7% |
+| **(d)** `>= c/6`, `w = 10–12` | `0.510x` (−49.0%) | **`0.458x` (−54.2%, +118.3% faster)** | `d_c3_w10_even_t4` −61.8%, `d_c4_w10_spl_t4` −61.8%, `d_c5_w11_fac_t4` −45.3%, `d_c5_w12_spl_t4` −56.2%, `d_c6_w10_fac_t4` −42.3% |
+
+All four short priority classes are now at **+79% to +118% faster** than C on the interleaved 5-round suite (memory stays far below the 10 GiB cap: e.g. `a_c7_w12_spl` 385–661 MB vs C 790–1175 MB, `d_c4_w10_spl_t4` 170 MB vs C 1063 MB).
+
+**Fair suite (`--fair --rounds 3`):**
+
+| Group | Geomean Rust/C | Notes |
+| :--- | ---: | :--- |
+| `det_t1` (11 cases) | **`0.432x` (−56.8%, +131.5% faster)** | `f_c5_w9_even_t1` −87.8%, `f_c7_w11_even_t1` −72.1% (`3.57s` vs `12.80s`), `f_b2a_c5_w11_t1` −66.8%, `f_c7_w10_odd_t1` −55.2%, `f_c5_w12_even_t1` −54.8%; exact ship/depth parity where checked |
+| `matched_mt` (2 cases) | **`0.570x` (−43.0%, +75.4% faster)** | `m_c5_w8_fac_t4` −34.2% (`0.86s` vs `1.31s`), `m_c5_w8_auto_t4` −50.6% (`0.85s` vs `1.72s`) |
+| `non_default` (6 cases) | **`0.547x` (−45.3%, +82.8% faster)** | `n_c4_w7_d1_t1` −58.9% (`0.88s` vs `2.15s`), `n_c4_w7_d2_t1` −57.6% (`0.92s` vs `2.17s`), `n_c5_w8_d2_t1` −27.6% (`3.46s` vs `4.77s`), `n_c5_w8_c18_t1` −39.0% (`4.92s` vs `8.07s`), `n_c6_w7_c18_t1` −39.1% (`9.59s` vs `15.75s`), `n_c7_w10_hyb_t4` −42.6% (`1.95s` vs `3.39s`) |
+
+**Long steady-state suite (`--long --rounds 3 --class all`):**
+
+| Priority Class | Wave 4 `--long` Geomean | Wave 5 `--long` Geomean (Speedup) | Case medians |
+| :--- | ---: | ---: | :--- |
+| **(a)** `< c/6`, `w = 10–12` | `0.541x` (Wave 4) / `0.553x` (post-audit class a) | **`0.439x` (−56.1%, +127.8% faster)** | `la_c7_w10_fac` −40.3% (`39.88s` vs `66.75s`), `la_c7_w11_fac` −78.5% (`1.53s` vs `7.13s`), `la_c7_w12_spl` −47.8% (`12.42s` vs `23.78s`), `la_c8_w12_spl` −44.5% (`7.92s` vs `14.27s`) |
+| **(b)** `>= c/6`, `w = 7–8` | `0.489x` | **`0.404x` (−59.6%, +147.5% faster)** | `lb_c4_w8_odd_t4` −73.3%, `lb_c5_w8_odd_t4` −63.9%, `lb_c6_w7_even_t4` −45.0%, `lb_c6_w8_even_t4` −49.6% |
+| **(c)** `< c/6`, `w = 5–7` | `0.621x` | **`0.537x` (−46.3%, +86.2% faster)** | `lc_c7_w7_even_t4` −37.0%, `lc_c8_w6_odd_t1` −45.6%, `lc_c10_w5_even_t4` −54.8% |
+| **(d)** `>= c/6`, `w = 10–12` | `0.730x` | **`0.579x` (−42.1%, +72.7% faster)** | `ld_c4_w10_spl_t4` −41.1%, `ld_c5_w11_fac_t4` −38.5%, `ld_c5_w12_spl_t4` −48.7%, `ld_c6_w10_fac_t4` −39.4% |
+
+The final non-default-mode patch (ALT search/table dispatch for depth 1/2, `-c`, and `hybrid`) leaves the depth-3 short/long modes above unchanged (spot checks on `f_c7_w6`, `f_c4_w7`, `f_c5_w8`, `c_c10_w5` were 0.988–1.007× within host noise). Peak RSS remains far below the 10 GiB cap; the new non-default code adds no tables or buffers (only generic monomorphization).
+
+### 15.3 Verification
+
+- `cargo fmt --manifest-path rust/app/Cargo.toml --check` and `cargo clippy --all-targets` (default and `--all-features`, `-D warnings`) on `rust/app` and `rust/qfind-pure-rs`: **0 warnings**.
+- `cargo test --manifest-path rust/app/Cargo.toml --all-targets`: **16/16 unit tests** + **341/341 `trycmd`/replay cases** passed.
+- `rust-anything gate rust/qfind-pure-rs`: **667/667** C-ABI cases passed, `#![forbid(unsafe_code)]`.
+- `--features la-verify` release build: **45/45** differential lookahead oracle sweep cases clean (exit `0` or `124`, 0 mismatches) across `W = 4..=14`, pair/factored/split/hybrid/cache, depth 1/2/3, `-t 1`/`-t 4`, `-c 18`, `-m`, `--split-cache-bits 8`, Hensel/forbidden/gutter/wave rules, `c/3`, and auto/calibration paths; followed by a clean production `--release` rebuild.
+- `rust-anything app replay`: **341/341 passed** on the clean production release binary.
+- Reference directories (`current/`, `original-2.4b/`, `original-with-readouts/`, `experiments/`): **0 modifications**.
