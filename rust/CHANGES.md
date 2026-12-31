@@ -587,3 +587,58 @@ The final non-default-mode patch (ALT search/table dispatch for depth 1/2, `-c`,
 - `--features la-verify` release build: **45/45** differential lookahead oracle sweep cases clean (exit `0` or `124`, 0 mismatches) across `W = 4..=14`, pair/factored/split/hybrid/cache, depth 1/2/3, `-t 1`/`-t 4`, `-c 18`, `-m`, `--split-cache-bits 8`, Hensel/forbidden/gutter/wave rules, `c/3`, and auto/calibration paths; followed by a clean production `--release` rebuild.
 - `rust-anything app replay`: **341/341 passed** on the clean production release binary.
 - Reference directories (`current/`, `original-2.4b/`, `original-with-readouts/`, `experiments/`): **0 modifications**.
+
+---
+
+## 16. Wave 6 Optimizations — Aligned Split/Factored Hot Paths, W8/W9-12 Factored Kernels, Pair/Queue Work, and W8 Auto-Factored (`O34`–`O44`)
+
+Implemented the Wave 6 design (`docs/designs/qfind-rust-optimizations-wave6.md`, `docs/concepts_brief_wave6.md`) with the plan's minimum group target met across all eleven benchmark groups and the conditional 0.500 path met for short-a, long-d, matched_mt, non_default, det_t1, and the already-met groups. Short-b, short-c, and long-c remain between 0.500 and 0.526 because the gated O38b W7 relocation did not pass and the W6 mask/BFS prototype was not landed.
+
+### 16.1 Summary of changes
+
+- **O34 — `AlignedBuf` and split hot path (`sys.rs`, `lookahead.rs`):**
+  - `AlignedBuf<T>` now caches its element pointer and length with private `AlignedBufStorage<T>` (`AlignedMmap`/`Vec<T>`) ownership and inherent `as_ptr`/`as_mut_ptr`/`len`/`is_empty`, eliminating per-access enum dispatch while preserving aligned `Vec<T>` fallback and `Send`/`Sync` safety bounds.
+  - Split level setup uses inline check plus `#[cold] #[inline(never)]` growth; mask/offset/row/side-cache accesses after established bounds use unchecked accesses with SAFETY comments; `SplitSideCache` uses a combined `u64` key; hot common-mask check is inlined before the out-of-line split call.
+- **O35 — W8 auto-factored tables (`params.rs`, fixtures):**
+  - Auto table selection is `width >= 8` for all thread counts; `--tables auto`, `--lookahead-method`, and `--split-cache-bits` help text corrected; `cli-help`/`err-no-args` and the two W8 search fixtures updated (final ship/depth/longest RLE unchanged). Policy recorded in `rust/DECISIONS.md` ADR-011; `tools/bench_classes.sh` left untouched. `c/6 w8 -t 1` odd/even stop-5 probes showed factored faster than pair (~0.65×), not a regression.
+- **O36 — Split miss/side-cache path (`lookahead.rs`):**
+  - Inline common-mask rejection (`split_common_is_zero`) skips ~78% of out-of-line split calls; `SplitLevel` caches mask base pointers; `SplitU33Cache` groups contiguous `ov13`/`word` entries, precomputes active r22 lanes, uses NEON nibble extraction where available with scalar fallback, and stores narrow `[u32; 4]` masks via `SplitU33Masks` for `res_bits <= 5`; setup avoids ~3 KiB zeroing with `MaybeUninit`; `SplitSideCache` uses a single combined key. Seqlock ordering, `word_mask` invariant, and `u8` wrap guards unchanged.
+- **O37 — W8 packed and W9-12 factored kernels (`lookahead.rs`, `tables.rs`):**
+  - W8 packed path uses a 256-entry `EXPAND8_U16_MASK` table, explicitly unrolled outer-product/intersection lanes, precomputed per-`i12` p22 masks/indices, direct `rows`/`r22` pointers; removed the low-hit-rate 8192-entry `FacW8U33Cache` (measured ~5% U33 / ~3.6% ext hits).
+  - Added `decode_rows_into_w` direct level decode and `Tables::factored_ref()` avoiding repeated option handling on factored paths.
+  - W9-12 non-packed `U33[i12]` uses exact rectangle-list union `(mh, ml, next)` plus hoisted `P22Info` (p22 indices/lane masks/any filters), replacing the scattered 32×32 row-scatter bitmatrix updates; W12 (`lr == 6`) retains the existing matrix path.
+- **O38/O39/O44 — Pair startup, queue visits/extensions, and first-candidate work (`lookahead.rs`, `queue.rs`, `search.rs`, `rule.rs`, `tables.rs`):**
+  - Compact per-width `t23_masks_pair` storage (stride `pair_mask_u64s(W)`) and flat `t22_masks_pair`; W6/W7 prebuilt mask loads use `prebuilt_pair_mask_w67`; first-candidate pair lookahead delegates to the slim `look_ahead_pair_built1_w` loop after setup; W6/W7 list filtering writes directly into reserved storage; W7 Kronecker queries use precomputed `p_l3`/`p_h4` bases, cached per-level `w7_t11` table masks, and replicated `low_r22_u64`.
+  - Queue path reconstruction uses `fill_path_rows` with a single row/parent load and a combined visited check (`same_state_with_path`) that tests plain/flipped together and avoids duplicate parent walks. Extension rows use `ExtRows` with an occupancy bitmap for O(1)-amortized free-slot allocation; `Phases` stores `c3_phase_mask` for branchless c/3 phase checks.
+- **O40 — Worker-persistent hybrid switch (`lookahead.rs`):** first budget overflow sets a per-worker `hybrid_use_split` flag; subsequent candidates dispatch directly to split.
+- **Deferred/rejected:** O38b W7 half-mask relocation was dropped after paired probes showed ~25% regression on `b_c2_w7_odd_t1`; O38b W6 mask/BFS prototype was not landed (gate not demonstrated); O41 (W12 split-cache bits 22) was not adopted because no memory exception was requested and default width-scaled bits remain; O42 stayed rejected; O43 was not triggered because O35 was accepted. See ADR-012.
+
+### 16.2 Benchmark results (`./tools/bench_classes.sh`, vs `gcc -O3 -mcpu=native -fopenmp -DINNER_SPLIT`, this session)
+
+| Suite / Group | Rust/C geomean | Status (target <=0.526 / <=0.500) |
+| :--- | ---: | :--- |
+| Short (a) (5 rounds) | **0.416x** | minimum + ideal |
+| Short (b) (5 rounds) | **0.501x** | minimum; ideal missed by 0.001 |
+| Short (c) (5 rounds) | **0.505x** | minimum; ideal missed |
+| Short (d) (3 rounds) | **0.398x** | minimum + ideal |
+| Long (a) (3 rounds) | **0.295x** | minimum + ideal |
+| Long (b) (3 rounds) | **0.319x** | minimum + ideal |
+| Long (c) (3 rounds) | **0.516x** | minimum; ideal missed |
+| Long (d) (3 rounds) | **0.485x** | minimum + ideal |
+| Fair `det_t1` (3 rounds) | **0.334x** | minimum + ideal (O35 gain excluded from fairness claim) |
+| Fair `matched_mt` (3 rounds) | **0.457x** | minimum + ideal |
+| Fair `non_default` (3 rounds) | **0.481x** | minimum + ideal |
+
+Representative case results: W8 factored `m_c5_w8_fac_t4` improved ~13-14% over the Stage-1 binary (5-round paired probe); W10/W11 factored stop-7 improved ~11-20% beyond Stage 1; W6 pair deep `c_c7_w6_odd_t1` improved ~6-8% wall / ~6.6% CPU; W7 deep CPU improved ~3%; split `ld_c4_w10_spl_t4` stop-12 improved ~7.5% wall and `ld_c5_w12_spl_t4` stop-5 ~6.6% wall over the pre-O36 build (measured by the O36 worker; targeted instruction probes -18% to -31% across split cases). Peak RSS stayed below 16 GiB and within baseline ranges on all groups (e.g., short-a W12 407 MB vs baseline 407 MB; W8/10/11 factored peaks ~12-206 MB).
+
+### 16.3 Verification
+
+- `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings` on `rust/app` and `rust/qfind-pure-rs`: **0 warnings**.
+- `cargo test --manifest-path rust/app/Cargo.toml --all-targets`: **16/16 unit tests** and **341/341 app-cases** passed.
+- `rust-anything gate rust/qfind-pure-rs`: **pass** (`#![forbid(unsafe_code)]` preserved).
+- `rust-anything app replay --build rust/app/target/release/qfind`: **341/341 passed** (ledger digests updated for the four documented O35 fixture edits).
+- `la-verify` release build into `/tmp/qfind-rs/la-verify-target`: 12/12 smoke commands for pair W6/W7/W8 t1 odd/even, factored W8/W10/W11, split W10/W11/W12, hybrid W6/W10 exited `0` or `124` with no mismatch.
+- Portability: `cargo check` succeeded for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (the existing target-cpu config emits expected ignored-feature notes on x86_64).
+- Bidirectional `.dmp` W7 and W10 smoke: `./qfind` dumps loaded by Rust and Rust dumps loaded by `./qfind`, both exited cleanly and printed `State successfully loaded`/`Success called on search root`.
+- SAFETY audit: new `unsafe` blocks/impls in `rust/app` have preceding `// SAFETY:` comments; pure crate remains `#![forbid(unsafe_code)]`.
+- Reference directories (`current/`, `original-2.4b/`, `original-with-readouts/`, `experiments/`): **0 modifications**; `tools/bench_classes.sh` untouched.

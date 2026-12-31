@@ -41,15 +41,17 @@ Search options:
                                 from 25% faster to 60% slower depending on the
                                 search.
   --tables <auto|pair|factored> lookup table representation (default: auto =
-                                per-pair below width 10, factored from 10).
+                                per-pair below width 8, factored from 8).
                                 factored needs a few MB instead of about 1.5 GB
                                 at width 10 (about 7x more per extra width) and
-                                is about as fast or faster from width 10; per-pair
+                                is about as fast or faster from width 8; per-pair
                                 is faster below.  Exhaustive either way.
   --lookahead-method <auto|cone|split|hybrid>
                                 how the full lookahead test is computed (default:
-                                auto = split from width 12, cone below).  All
-                                give the same answers, so the search is the same;
+                                auto = split from width 12, split at width 10-11
+                                for slow speeds, cone below; high-speed width
+                                10-11 factored searches also calibrate cone vs split).
+                                All give the same answers, so the search is the same;
                                 only speed differs.  cone: whole rows (cost per
                                 test grows with width); split: low and high half
                                 rows joined on their 2 overlap bits (cost per test
@@ -58,8 +60,8 @@ Search options:
   --lookahead-budget <N>        hybrid: work units before switching to split
                                 (default: 256).
   --split-cache-bits <N>        split and hybrid: 2^N cache entries per half,
-                                shared by all threads (default: 22 = 1152 MB).
-                                Larger is faster at width 11 and above.
+                                shared by all threads (default: 19 for widths 10-11,
+                                21 for width 12, 22 otherwise).
 
 Memory options:
   -c, --cache-mem <number>      allocate N megabytes per thread for a lookahead

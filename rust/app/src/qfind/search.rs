@@ -19,7 +19,7 @@ use super::params::{
     MAXPERIOD, P_DEPTHLIMIT, P_DUMPINTERVAL, P_DUMPMODE, P_EARLYEXIT, P_EVERYDEPTH, P_FIRSTDEEP,
     P_LONGEST, P_MEMLIMIT, P_MINEXTENSION, P_NUMTHREADS, P_PERIOD, P_PRINTDEEP,
 };
-use super::queue::{Node, Queue, Row};
+use super::queue::{ExtRows, Node, Queue, Row};
 use super::rle::OutputState;
 use super::rule::Phases;
 use super::sys::{
@@ -617,11 +617,8 @@ impl SearchContext {
         let curr_row = 2 * period + 1;
         let mut path_rows = [0u16; 2 * MAXPERIOD + 2];
         let mut row_phase = self.queue.peek_phase(the_node);
-        let mut x = the_node;
-        for i in (0..curr_row).rev() {
-            path_rows[i] = self.queue.row(x);
-            x = self.queue.parent(x);
-        }
+        self.queue
+            .fill_path_rows(the_node, &mut path_rows[..curr_row]);
         self.workers[0].forget_level(curr_row);
 
         let pre_offset =
@@ -674,15 +671,15 @@ impl SearchContext {
                 } else {
                     match_flag = false;
                 }
-                if !match_flag && let Some(slot) = ext_rows.get_mut(di) {
-                    *slot = None;
+                if !match_flag {
+                    ext_rows.clear(di);
                 }
             }
 
             if match_flag {
                 let (saved_row, ext_done_after) = {
                     let ext_rows = self.queue.ext_rows.get_mut().expect("ext_rows mutex");
-                    let er = ext_rows[di].as_mut().expect("extension row present");
+                    let er = ext_rows.entry_mut(di).expect("extension row present");
                     let deep_start = usize::from(er[1]) + 2;
                     er[1] += 1;
                     (er[deep_start], er[1] > er[0])
@@ -698,7 +695,11 @@ impl SearchContext {
                 }
                 if first_row == num_candidates {
                     eprintln!("Warning: invalid extension row at node {the_node} in process()");
-                    self.queue.ext_rows.get_mut().expect("ext_rows mutex")[di] = None;
+                    self.queue
+                        .ext_rows
+                        .get_mut()
+                        .expect("ext_rows mutex")
+                        .clear(di);
                     first_row = 0;
                     dropped = true;
                 } else {
@@ -760,7 +761,7 @@ impl SearchContext {
                         }
                     } else {
                         let ext_rows = self.queue.ext_rows.get_mut().expect("ext_rows mutex");
-                        if let Some(Some(er)) = ext_rows.get_mut(di) {
+                        if let Some(er) = ext_rows.entry_mut(di) {
                             er[1] = er[0] + 1;
                         }
                     }
@@ -770,7 +771,7 @@ impl SearchContext {
                     if let Some(Some(er)) = ext_rows.get(di)
                         && er[1] > er[0]
                     {
-                        ext_rows[di] = None;
+                        ext_rows.clear(di);
                     }
                     first_row += 1;
                 }
@@ -1869,12 +1870,9 @@ fn bfs_precompute_worker<const W: usize, const MODE: u8>(
         if j >= n {
             break;
         }
-        let mut node = pre_nodes[j];
+        let node = pre_nodes[j];
         let mut row_phase = queue.peek_phase(node);
-        for i in (0..curr_row).rev() {
-            path_rows[i] = queue.row(node);
-            node = queue.parent(node);
-        }
+        queue.fill_path_rows(node, &mut path_rows[..curr_row]);
         worker.forget_level(curr_row);
         row_phase += 1;
         if row_phase == period {
@@ -1990,7 +1988,7 @@ trait DfsQueue {
     fn peek_phase(&self, i: Node) -> usize;
     fn ext_index_load(&self, active_idx: usize) -> u32;
     fn ext_index_store(&mut self, active_idx: usize, val: u32);
-    fn ext_rows_lock(&self) -> &Mutex<Vec<Option<Vec<Row>>>>;
+    fn ext_rows_lock(&self) -> &Mutex<ExtRows>;
     fn save_extension(
         &mut self,
         active_idx: usize,
@@ -2042,6 +2040,11 @@ impl DfsQueue for SingleQueueView<'_> {
     }
 
     #[inline(always)]
+    fn fill_path_rows(&self, x: Node, dst: &mut [Row]) {
+        self.queue.fill_path_rows(x, dst);
+    }
+
+    #[inline(always)]
     fn peek_phase(&self, i: Node) -> usize {
         self.queue.peek_phase(i)
     }
@@ -2057,7 +2060,7 @@ impl DfsQueue for SingleQueueView<'_> {
     }
 
     #[inline(always)]
-    fn ext_rows_lock(&self) -> &Mutex<Vec<Option<Vec<Row>>>> {
+    fn ext_rows_lock(&self) -> &Mutex<ExtRows> {
         &self.queue.ext_rows
     }
 
@@ -2603,7 +2606,7 @@ fn depth_first_core<Q: DfsQueue, const W: usize, const MODE: u8>(
                     // Extension already covers `how_deep`; keep saved entry intact (reload == 1).
                     return (true, false);
                 }
-                let entry = guard[ext_index].take();
+                let entry = guard.take(ext_index);
                 if match_flag { entry } else { None }
             } else {
                 None
@@ -2856,7 +2859,7 @@ struct ParallelQueueView<'a> {
     queue_phase: usize,
     next_rephase: Node,
     full_period: bool,
-    ext_rows: &'a Mutex<Vec<Option<Vec<Row>>>>,
+    ext_rows: &'a Mutex<ExtRows>,
     ext_rows_cap: usize,
     active_ext_idx: &'a [AtomicU32],
     symmetry: i32,
@@ -2962,7 +2965,7 @@ impl ParallelQueueView<'_> {
             next_rephase: len as u32,
             head_depth: len as i64,
             tail_depth: len as i64,
-            ext_rows: Mutex::new(Vec::new()),
+            ext_rows: Mutex::new(ExtRows::new()),
             ext_rows_cap: self.ext_rows_cap,
             ext_index: Vec::new(),
             ext_q_head: 0,
@@ -3006,7 +3009,7 @@ impl DfsQueue for &ParallelQueueView<'_> {
     }
 
     #[inline(always)]
-    fn ext_rows_lock(&self) -> &Mutex<Vec<Option<Vec<Row>>>> {
+    fn ext_rows_lock(&self) -> &Mutex<ExtRows> {
         self.ext_rows
     }
 

@@ -347,11 +347,30 @@ unsafe impl Zeroable for u64 {}
 // SAFETY: Fixed array of `u64`, non-ZST, valid when all-zero.
 unsafe impl Zeroable for [u64; 4] {}
 
-/// Typed buffer backed by `AlignedMmap` (2 MiB hugepages on Linux for `>= 2 MiB`), falling back to `Vec<T>`.
-pub enum AlignedBuf<T> {
-    Mmap { map: AlignedMmap, len: usize },
+/// Storage owning the allocation backing an `AlignedBuf`.
+#[allow(dead_code)]
+enum AlignedBufStorage<T> {
+    Mmap(AlignedMmap),
     Vec(Vec<T>),
 }
+
+/// Typed buffer backed by `AlignedMmap` (2 MiB hugepages on Linux for `>= 2 MiB`), falling back to `Vec<T>`.
+///
+/// Caches the element pointer and length alongside the owning storage so hot-path slice
+/// reconstruction never dispatches on the storage variant.
+pub struct AlignedBuf<T> {
+    ptr: *mut T,
+    len: usize,
+    #[allow(dead_code)]
+    storage: AlignedBufStorage<T>,
+}
+
+// SAFETY: `AlignedBuf<T>` uniquely owns its storage; `ptr` points into that same allocation and
+// is only exposed as shared references when `&self` permits it.
+unsafe impl<T: Send> Send for AlignedBuf<T> {}
+// SAFETY: `AlignedBuf<T>` uniquely owns its storage; `ptr` points into that same allocation and
+// shared access only exposes `&[T]` when `T: Sync`.
+unsafe impl<T: Sync> Sync for AlignedBuf<T> {}
 
 impl<T: Zeroable> AlignedBuf<T> {
     pub fn new_zeroed(len: usize) -> Self {
@@ -362,9 +381,20 @@ impl<T: Zeroable> AlignedBuf<T> {
             && let Some(map) = AlignedMmap::new_zeroed(byte_len)
         {
             debug_assert_eq!((map.as_mut_ptr() as usize) % std::mem::align_of::<T>(), 0);
-            return Self::Mmap { map, len };
+            let ptr = map.as_mut_ptr().cast::<T>();
+            return Self {
+                ptr,
+                len,
+                storage: AlignedBufStorage::Mmap(map),
+            };
         }
-        Self::Vec(vec![T::default(); len])
+        let mut v = vec![T::default(); len];
+        let ptr = v.as_mut_ptr();
+        Self {
+            ptr,
+            len,
+            storage: AlignedBufStorage::Vec(v),
+        }
     }
 
     pub fn new_zeroed_4k(len: usize) -> Self {
@@ -375,9 +405,44 @@ impl<T: Zeroable> AlignedBuf<T> {
             && let Some(map) = AlignedMmap::new_zeroed_4k(byte_len)
         {
             debug_assert_eq!((map.as_mut_ptr() as usize) % std::mem::align_of::<T>(), 0);
-            return Self::Mmap { map, len };
+            let ptr = map.as_mut_ptr().cast::<T>();
+            return Self {
+                ptr,
+                len,
+                storage: AlignedBufStorage::Mmap(map),
+            };
         }
-        Self::Vec(vec![T::default(); len])
+        let mut v = vec![T::default(); len];
+        let ptr = v.as_mut_ptr();
+        Self {
+            ptr,
+            len,
+            storage: AlignedBufStorage::Vec(v),
+        }
+    }
+}
+
+impl<T> AlignedBuf<T> {
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr.cast_const()
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -385,26 +450,18 @@ impl<T> std::ops::Deref for AlignedBuf<T> {
     type Target = [T];
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Mmap { map, len } => {
-                // SAFETY: `map` holds `len * size_of::<T>()` initialized zeroed bytes aligned for `T`.
-                unsafe { std::slice::from_raw_parts(map.as_mut_ptr().cast::<T>(), *len) }
-            }
-            Self::Vec(v) => v.as_slice(),
-        }
+        // SAFETY: `self.ptr` points to `self.len` initialized, aligned `T` elements owned by
+        // `self.storage` for the lifetime of `&self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
 impl<T> std::ops::DerefMut for AlignedBuf<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Mmap { map, len } => {
-                // SAFETY: `&mut self` guarantees exclusive access; `map` holds `len` aligned elements.
-                unsafe { std::slice::from_raw_parts_mut(map.as_mut_ptr().cast::<T>(), *len) }
-            }
-            Self::Vec(v) => v.as_mut_slice(),
-        }
+        // SAFETY: `&mut self` guarantees exclusive access; `self.ptr` points to `self.len`
+        // initialized, aligned `T` elements owned by `self.storage`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 

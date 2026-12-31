@@ -864,6 +864,8 @@ pub struct Phases {
     pub back_off: [usize; MAXPERIOD],
     pub double_off: [usize; MAXPERIOD],
     pub triple_off: [usize; MAXPERIOD],
+    /// Bit `i` is set iff `triple_off[i] == period` (`c/3` phase check without two loads).
+    pub c3_phase_mask: u32,
     pub equiv_row: [[i32; MAXPERIOD]; 2],
 }
 
@@ -936,13 +938,26 @@ impl Phases {
             }
         }
 
+        let mut c3_phase_mask = 0u32;
+        for (i, &off) in triple_off.iter().enumerate().take(period) {
+            if off == period {
+                c3_phase_mask |= 1u32 << i;
+            }
+        }
+
         Self {
             period,
             fwd_off,
             back_off,
             double_off,
             triple_off,
+            c3_phase_mask,
             equiv_row,
         }
+    }
+
+    #[inline(always)]
+    pub fn is_c3_phase(&self, row_phase: usize) -> bool {
+        ((self.c3_phase_mask >> row_phase) & 1) != 0
     }
 }

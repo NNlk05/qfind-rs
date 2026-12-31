@@ -1,3 +1,4 @@
+use std::ops::Deref;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
@@ -15,6 +16,98 @@ pub type Row = u16;
 pub struct VisitedPrefix {
     pub tail_hash: u64,
     pub all_zero_ancestors: bool,
+}
+
+/// Extension-row storage with an occupancy bitmap so the lowest free slot is found without
+/// scanning every `Option<Vec<Row>>` (the deep DFS hot path saves extensions frequently).
+#[derive(Clone, Default)]
+pub struct ExtRows {
+    rows: Vec<Option<Vec<Row>>>,
+    used: Vec<u64>,
+}
+
+impl ExtRows {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_words(&mut self, len: usize) {
+        let words = len.div_ceil(64);
+        if self.used.len() < words {
+            self.used.resize(words, 0);
+        }
+    }
+
+    fn ensure_len(&mut self, len: usize) {
+        if self.rows.len() < len {
+            self.rows.resize_with(len, || None);
+            self.ensure_words(len);
+        }
+    }
+
+    /// Lowest free index in `[2, cap)`, extending `rows` with `None` slots as needed.
+    fn alloc_slot(&mut self, cap: usize) -> Option<usize> {
+        if cap <= 2 {
+            return None;
+        }
+        let limit = self.rows.len().min(cap);
+        if limit > 2 {
+            let max_word = limit.div_ceil(64);
+            for (wi, &word) in self.used.iter().enumerate().take(max_word) {
+                let base = wi << 6;
+                let mut inv = !word;
+                if wi == 0 {
+                    inv &= !3u64;
+                }
+                let remain = limit - base;
+                if remain < 64 {
+                    inv &= (1u64 << remain) - 1;
+                }
+                if inv != 0 {
+                    return Some(base + inv.trailing_zeros() as usize);
+                }
+            }
+        }
+        let next = self.rows.len().max(2);
+        if next < cap { Some(next) } else { None }
+    }
+
+    pub fn set_some(&mut self, idx: usize, val: Vec<Row>) {
+        self.ensure_len(idx + 1);
+        self.rows[idx] = Some(val);
+        self.used[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    pub fn clear(&mut self, idx: usize) {
+        if let Some(slot) = self.rows.get_mut(idx) {
+            *slot = None;
+            if let Some(word) = self.used.get_mut(idx >> 6) {
+                *word &= !(1u64 << (idx & 63));
+            }
+        }
+    }
+
+    pub fn take(&mut self, idx: usize) -> Option<Vec<Row>> {
+        let val = self.rows.get_mut(idx)?.take();
+        if val.is_some()
+            && let Some(word) = self.used.get_mut(idx >> 6)
+        {
+            *word &= !(1u64 << (idx & 63));
+        }
+        val
+    }
+
+    pub fn entry_mut(&mut self, idx: usize) -> Option<&mut Vec<Row>> {
+        self.rows.get_mut(idx)?.as_mut()
+    }
+}
+
+impl Deref for ExtRows {
+    type Target = Vec<Option<Vec<Row>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
 }
 
 pub struct Queue {
@@ -48,7 +141,7 @@ pub struct Queue {
     pub head_depth: i64,
     pub tail_depth: i64,
 
-    pub ext_rows: Mutex<Vec<Option<Vec<Row>>>>,
+    pub ext_rows: Mutex<ExtRows>,
     pub ext_rows_cap: usize,
     pub ext_index: Vec<u32>,
     pub ext_q_head: u32,
@@ -146,7 +239,7 @@ impl Queue {
             next_rephase: 0,
             head_depth: 0,
             tail_depth: 0,
-            ext_rows: Mutex::new(Vec::new()),
+            ext_rows: Mutex::new(ExtRows::new()),
             ext_rows_cap,
             ext_index: try_alloc_zeroed_vec::<u32>(ext_index_len)
                 .unwrap_or_else(|| vec![0; ext_index_len]),
@@ -204,6 +297,22 @@ impl Queue {
     #[inline(always)]
     pub fn parent_offset(&self, i: Node) -> u32 {
         u32::from(self.rows[i as usize] >> self.width)
+    }
+
+    #[inline(always)]
+    pub fn fill_path_rows(&self, mut x: Node, dst: &mut [Row]) {
+        if self.flat_parents {
+            for slot in dst.iter_mut().rev() {
+                *slot = self.rows[x as usize] & self.row_bits;
+                x = self.parents[x as usize];
+            }
+        } else {
+            for slot in dst.iter_mut().rev() {
+                let raw = self.rows[x as usize];
+                *slot = raw & self.row_bits;
+                x = self.base[(x as usize) >> self.base_bits] + u32::from(raw >> self.width);
+            }
+        }
     }
 
     #[inline(always)]
@@ -469,47 +578,40 @@ impl Queue {
         path_rows: &[Row],
         curr_row: usize,
         r: Row,
+        allow_flip: bool,
     ) -> bool {
         let k = self.n_rows_in_state;
         let mut expected = r;
+        let mut plain = true;
+        let mut flipped = allow_flip;
         for step in 0..k {
-            if (p as usize) >= self.q_size || self.is_empty_cell(p) {
+            if (p as usize) >= self.q_size {
                 return false;
             }
-            if self.row(p) != expected {
+            let raw = self.rows[p as usize];
+            if raw == u16::MAX {
                 return false;
             }
-            p = self.parent(p);
+            let row = raw & self.row_bits;
+            if row != expected {
+                plain = false;
+            }
+            if allow_flip && self.flip_row[row as usize] != expected {
+                flipped = false;
+            }
+            if !plain && !flipped {
+                return false;
+            }
+            p = if self.flat_parents {
+                self.parents[p as usize]
+            } else {
+                self.base[(p as usize) >> self.base_bits] + u32::from(raw >> self.width)
+            };
             if step + 1 < k {
                 expected = path_rows[curr_row - 1 - step];
             }
         }
-        true
-    }
-
-    #[inline]
-    fn same_state_flipped_with_path(
-        &self,
-        mut p: Node,
-        path_rows: &[Row],
-        curr_row: usize,
-        r: Row,
-    ) -> bool {
-        let k = self.n_rows_in_state;
-        let mut expected = r;
-        for step in 0..k {
-            if (p as usize) >= self.q_size || self.is_empty_cell(p) {
-                return false;
-            }
-            if self.flip_row[self.row(p) as usize] != expected {
-                return false;
-            }
-            p = self.parent(p);
-            if step + 1 < k {
-                expected = path_rows[curr_row - 1 - step];
-            }
-        }
-        true
+        plain || flipped
     }
 
     #[inline]
@@ -529,10 +631,13 @@ impl Queue {
             if hash_node == 0 {
                 return (false, hash_val);
             }
-            if self.same_state_with_path(hash_node, path_rows, curr_row, r)
-                || (self.symmetry == SYM_ASYM
-                    && self.same_state_flipped_with_path(hash_node, path_rows, curr_row, r))
-            {
+            if self.same_state_with_path(
+                hash_node,
+                path_rows,
+                curr_row,
+                r,
+                self.symmetry == SYM_ASYM,
+            ) {
                 return (true, hash_val);
             }
             return (false, hash_val);
@@ -867,9 +972,7 @@ impl Queue {
                     eprintln!(
                         "Warning: non-matching rows detected at node {x} in doCompactPart2()"
                     );
-                    if let Some(slot) = ext_rows.get_mut(ej) {
-                        *slot = None;
-                    }
+                    ext_rows.clear(ej);
                     self.ext_index[i] = 0;
                 }
             }
@@ -891,7 +994,7 @@ impl Queue {
     #[cold]
     #[inline(never)]
     pub fn save_extension_atomic(
-        ext_rows_lock: &Mutex<Vec<Option<Vec<Row>>>>,
+        ext_rows_lock: &Mutex<ExtRows>,
         ext_rows_cap: usize,
         ext_index_slot: &AtomicU32,
         start_row: usize,
@@ -911,19 +1014,12 @@ impl Queue {
             if aborting.load(Ordering::Relaxed) != 0 {
                 return;
             }
-            let mut idx = 2usize;
-            while idx < rows.len() && rows[idx].is_some() {
-                idx += 1;
-            }
-            if idx >= ext_rows_cap {
+            let Some(idx) = rows.alloc_slot(ext_rows_cap) else {
                 eprintln!("Error: no available extension indices.");
                 let _ = aborting.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
                 return;
-            }
-            if idx >= rows.len() {
-                rows.resize_with(idx + 1, || None);
-            }
-            rows[idx] = Some(buf);
+            };
+            rows.set_some(idx, buf);
             idx as u32
         };
         ext_index_slot.store(ext_idx, Ordering::Relaxed);

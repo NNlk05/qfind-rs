@@ -442,11 +442,11 @@ pub struct PairTables {
     high_ov_mask: Box<[[u16; 4]]>,
     low_evolve_flat: Box<[i16]>,
     high_evolve_flat: Box<[i16]>,
-    /// Prebuilt L1d/L2-resident `W = 7` Kronecker `bucket_mask` half-tables (`156 KiB` total):
+    /// Prebuilt L1d/L2-resident `W = 7` Kronecker `bucket_mask` half-tables (`210 KiB` total):
     /// yields the exact 128-bit `bucket_mask(row1, row2, r4)` without chasing 4 MiB `PairTables`.
     low_bkmask_ov: Box<[u8]>,
     high_bkmask_ov: Box<[u8]>,
-    low_r22_u8: Box<[u8]>,
+    low_r22_u64: Box<[u64]>,
     high_r22_u16: Box<[u16]>,
     /// Prebuilt `W = 8` Kronecker `bucket_mask` half-tables (`128 KiB` total): yields the exact
     /// 256-bit `bucket_mask(row1, row2, r4)` without decoding 8 MiB `PairTables` arena buckets.
@@ -555,7 +555,7 @@ impl PairTables {
             high_evolve_flat: Box::new([]),
             low_bkmask_ov: Box::new([]),
             high_bkmask_ov: Box::new([]),
-            low_r22_u8: Box::new([]),
+            low_r22_u64: Box::new([]),
             high_r22_u16: Box::new([]),
             low_bkmask_w8: Box::new([]),
             high_bkmask_w8: Box::new([]),
@@ -612,8 +612,8 @@ impl PairTables {
         } else {
             Vec::new()
         };
-        let mut low_r22_u8 = if build_w7_bk {
-            vec![0u8; (low_pairs << low_res_bits) << 2]
+        let mut low_r22_u64 = if build_w7_bk {
+            vec![0u64; (low_pairs << low_res_bits) << 2]
         } else {
             Vec::new()
         };
@@ -632,7 +632,7 @@ impl PairTables {
                     if build_w7_bk {
                         let il = (lp << 3) | r4l;
                         low_bkmask_ov[il] |= 1u8 << ov;
-                        low_r22_u8[(il << 2) | ov] |= 1u8 << (r3l & 7);
+                        low_r22_u64[(il << 2) | ov] |= 0x0101_0101_0101_0101u64 << (r3l & 7);
                     } else if build_w8_bk {
                         let il = (lp << low_res_bits) | r4l;
                         low_bkmask_w8[il] |= 1u32 << r3l;
@@ -692,7 +692,7 @@ impl PairTables {
         if build_w7_bk {
             self.low_bkmask_ov = low_bkmask_ov.into_boxed_slice();
             self.high_bkmask_ov = high_bkmask_ov.into_boxed_slice();
-            self.low_r22_u8 = low_r22_u8.into_boxed_slice();
+            self.low_r22_u64 = low_r22_u64.into_boxed_slice();
             self.high_r22_u16 = high_r22_u16.into_boxed_slice();
         } else if build_w8_bk {
             self.low_bkmask_w8 = low_bkmask_w8.into_boxed_slice();
@@ -707,14 +707,15 @@ impl PairTables {
     }
 
     /// Compute the exact 128-bit `bucket_mask(row1, row2, r4)` for `W = 7` from prebuilt
-    /// L1d/L2-resident half-tables (`156 KiB` total), given pre-split half-pair indices
-    /// `p_l = ((row1 & 15) << 4) | (row2 & 15)` and `p_h = ((row1 >> 2) << 5) | (row2 >> 2)`.
+    /// L1d/L2-resident half-tables (`210 KiB` total), given pre-shifted half-pair bases
+    /// `p_l3 = p_l << 3` (`p_l = ((row1 & 15) << 4) | (row2 & 15)`) and
+    /// `p_h4 = p_h << 4` (`p_h = ((row1 >> 2) << 5) | (row2 >> 2)`).
     #[inline(always)]
-    pub fn kronecker_bkmask_w7_pairs(&self, p_l: usize, p_h: usize, r4: usize) -> (u64, u64) {
+    pub fn kronecker_bkmask_w7_bases(&self, p_l3: usize, p_h4: usize, r4: usize) -> (u64, u64) {
         debug_assert_eq!(self.width, 7);
-        debug_assert!(self.half_masks_ready && p_l < 256 && p_h < 1024 && r4 < 128);
-        let il = (p_l << 3) | (r4 & 7);
-        let ih = (p_h << 4) | (r4 >> 3);
+        debug_assert!(self.half_masks_ready && p_l3 < 2048 && p_h4 < 16384 && r4 < 128);
+        let il = p_l3 | (r4 & 7);
+        let ih = p_h4 | (r4 >> 3);
         // SAFETY: `il < 2048`, `ih < 16384`, `((il << 2) | ov) < 8192`, `((ih << 2) | ov) < 65536`.
         unsafe {
             let mut ov_m =
@@ -726,9 +727,8 @@ impl PairTables {
             while ov_m != 0 {
                 let ov = ov_m.trailing_zeros() as usize;
                 ov_m &= ov_m - 1;
-                let bl = *self.low_r22_u8.get_unchecked(bl_base | ov);
+                let rep = *self.low_r22_u64.get_unchecked(bl_base | ov);
                 let bh = usize::from(*self.high_r22_u16.get_unchecked(bh_base | ov));
-                let rep = u64::from(bl).wrapping_mul(0x0101_0101_0101_0101u64);
                 m0 |= rep & *EXPAND_BYTE_MASK.get_unchecked(bh & 0xFF);
                 m1 |= rep & *EXPAND_BYTE_MASK.get_unchecked(bh >> 8);
             }
@@ -736,7 +736,17 @@ impl PairTables {
         }
     }
 
+    /// Compute the exact 128-bit `bucket_mask(row1, row2, r4)` for `W = 7` from pre-split
+    /// half-pair indices `p_l = ((row1 & 15) << 4) | (row2 & 15)` and
+    /// `p_h = ((row1 >> 2) << 5) | (row2 >> 2)`.
+    #[cfg(any(test, feature = "la-verify"))]
+    #[inline(always)]
+    pub fn kronecker_bkmask_w7_pairs(&self, p_l: usize, p_h: usize, r4: usize) -> (u64, u64) {
+        self.kronecker_bkmask_w7_bases(p_l << 3, p_h << 4, r4)
+    }
+
     /// Compute the exact 128-bit `bucket_mask(row1, row2, r4)` for `W = 7`.
+    #[cfg(any(test, feature = "la-verify"))]
     #[inline(always)]
     pub fn kronecker_bkmask_w7(&self, row1: usize, row2: usize, r4: usize) -> (u64, u64) {
         let p_l = ((row1 & 15) << 4) | (row2 & 15);
@@ -1193,6 +1203,29 @@ impl PairTables {
                     m[3] |= rep & *EXPAND_U16_MASK.get_unchecked(h >> 12);
                 }
                 m
+            }
+        }
+    }
+
+    /// Direct prebuilt `table_mask` load for `W = 6` (one word) or `W = 7` (two words),
+    /// avoiding the generic `[u64; 4]` construction in the per-level setup loops.
+    #[inline(always)]
+    pub fn prebuilt_pair_mask_w67<const W: usize>(&self, row1: usize, row2: usize) -> [u64; 2] {
+        debug_assert_eq!(self.width, W);
+        debug_assert!(self.prebuilt && (W == 6 || W == 7));
+        debug_assert!(row1 < (1usize << W) && row2 < (1usize << W));
+        let row12 = (row1 << W) | row2;
+        if W == 6 {
+            // SAFETY: `row12 < (1 << 12) == pair_masks.len() / 1` and `prebuilt` is read-only.
+            [unsafe { self.pair_masks.load_prebuilt_unchecked(row12) }, 0]
+        } else {
+            let base = row12 * 2;
+            // SAFETY: `base + 1 < (1 << 14) == pair_masks.len()` and `prebuilt` is read-only.
+            unsafe {
+                [
+                    self.pair_masks.load_prebuilt_unchecked(base),
+                    self.pair_masks.load_prebuilt_unchecked(base + 1),
+                ]
             }
         }
     }
@@ -2304,11 +2337,7 @@ pub fn hash_table_words(words: &[u16]) -> u32 {
 /// Precondition: the caller MUST have already verified the group is non-empty (`mask != 0`).
 #[inline(always)]
 pub fn fac_wrap_len(start: u8, end: u8) -> usize {
-    (usize::from(end)
-        .wrapping_sub(usize::from(start))
-        .wrapping_sub(1)
-        & 255)
-        + 1
+    usize::from(end.wrapping_sub(start).wrapping_sub(1)) + 1
 }
 
 pub struct FactoredTables {
@@ -3041,6 +3070,114 @@ impl FactoredTables {
         &buf[..count]
     }
 
+    /// Decode the predecessor rows for `(t_ref, row4)` directly into `out`, avoiding the
+    /// intermediate scratch-slice copy used by `rows_w` in level setup.
+    #[inline(always)]
+    pub fn decode_rows_into_w<const W: usize>(
+        &self,
+        t_ref: u32,
+        row4: usize,
+        out: &mut Vec<u16>,
+        cap: usize,
+    ) -> usize {
+        let lb = if W != 0 {
+            fac_low_half_bits(W)
+        } else {
+            self.low_half_bits
+        };
+        let hb = if W != 0 {
+            fac_high_half_bits(W)
+        } else {
+            self.high_half_bits
+        };
+        let hs = if W != 0 {
+            fac_high_half_shift(W)
+        } else {
+            self.high_half_shift
+        };
+        let lr = if W != 0 {
+            fac_low_result_bits(W)
+        } else {
+            self.low_result_bits
+        };
+        let hr = if W != 0 {
+            fac_high_result_bits(W)
+        } else {
+            self.high_result_bits
+        };
+        let low_opp = if W != 0 {
+            fac_low_offsets_per_pair(W)
+        } else {
+            self.low_offsets_per_pair
+        };
+        let high_opp = if W != 0 {
+            fac_high_offsets_per_pair(W)
+        } else {
+            self.high_offsets_per_pair
+        };
+        let rm = (1usize << lr) - 1;
+        let low_pair = (t_ref & 0xFFFF) as usize;
+        let high_pair = (t_ref >> 16) as usize;
+        let row4_low = row4 & rm;
+        let row4_high = row4 >> lr;
+        let li = (low_pair << lr) | row4_low;
+        let hi = (high_pair << hr) | row4_high;
+        out.clear();
+        debug_assert!(li < self.low_half_masks.len() && hi < self.high_half_masks.len());
+        // SAFETY: `li` and `hi` are bounded by the allocated half-mask table sizes.
+        let mut overlap_mask = unsafe {
+            *self.low_half_masks.get_unchecked(li) & *self.high_half_masks.get_unchecked(hi)
+        };
+        if overlap_mask == 0 {
+            return 0;
+        }
+        if out.capacity() < cap {
+            out.reserve(cap);
+        }
+        let dst = out.as_mut_ptr();
+        let mut count = 0usize;
+        let lo_base = low_pair * low_opp + (row4_low << 2);
+        let hi_base = high_pair * high_opp + (row4_high << 2);
+        let low_rows_base = low_pair << lb;
+        let high_rows_base = high_pair << hb;
+        while overlap_mask != 0 {
+            let ov = overlap_mask.trailing_zeros() as usize;
+            overlap_mask &= overlap_mask - 1;
+            // SAFETY: `lo_base + ov + 1`/`hi_base + ov + 1` are valid offset entries for a set
+            // bit of `overlap_mask`; wrapped group lengths stay inside the pair's row bucket.
+            let (l_slice, h_slice) = unsafe {
+                let ls_u8 = *self.low_half_offsets.get_unchecked(lo_base + ov);
+                let le_u8 = *self.low_half_offsets.get_unchecked(lo_base + ov + 1);
+                let hs_u8 = *self.high_half_offsets.get_unchecked(hi_base + ov);
+                let he_u8 = *self.high_half_offsets.get_unchecked(hi_base + ov + 1);
+                let ls = usize::from(ls_u8);
+                let l_len = fac_wrap_len(ls_u8, le_u8);
+                let hs_i = usize::from(hs_u8);
+                let h_len = fac_wrap_len(hs_u8, he_u8);
+                (
+                    self.low_half_rows
+                        .get_unchecked(low_rows_base + ls..low_rows_base + ls + l_len),
+                    self.high_half_rows
+                        .get_unchecked(high_rows_base + hs_i..high_rows_base + hs_i + h_len),
+                )
+            };
+            for &lr_b in l_slice {
+                let lr16 = u16::from(lr_b);
+                for &hr_b in h_slice {
+                    debug_assert!(count < cap);
+                    // SAFETY: `count < cap <= out.capacity()` and this writes `count + 1` entries.
+                    unsafe {
+                        *dst.add(count) = lr16 | (u16::from(hr_b) << hs);
+                    }
+                    count += 1;
+                }
+            }
+        }
+        // SAFETY: `0..count` entries were initialized above and `count <= cap <= out.capacity()`.
+        unsafe { out.set_len(count) };
+        count
+    }
+
     #[inline(always)]
     pub fn prepare_inner_23_into_w<const W: usize>(
         &self,
@@ -3417,6 +3554,17 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// Borrow the factored tables without re-checking the `Option` discriminant.
+    ///
+    /// Callers must only invoke this on factored-table paths (`use_factored` / split lookahead),
+    /// which always build `factored` in `Tables::build`.
+    #[inline(always)]
+    pub fn factored_ref(&self) -> &FactoredTables {
+        debug_assert!(self.factored.is_some());
+        // SAFETY: `factored` is `Some` on every factored/split table configuration.
+        unsafe { self.factored.as_ref().unwrap_unchecked() }
+    }
+
     pub fn build(
         width: usize,
         params: &[i32],

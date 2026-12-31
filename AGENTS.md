@@ -1,7 +1,3 @@
----
-description: Guardrails, optimization priorities, verification workflow, and known traps for qfind-rs.
----
-
 # `qfind-rs` Agent Rules
 
 ## 1. Untouched Reference Directories
@@ -40,5 +36,8 @@ There is no workspace `rust/Cargo.toml`; invoke `cargo` with explicit manifest p
 ## 5. Known Performance & Correctness Pitfalls
 - **Avoid eager startup work on short/hybrid runs:** Keep `PairTables::prebuild_all` capped at `W <= 5` (eager prebuild at `W = 7` adds ~25 ms and regresses short searches by >150%). Only call `split_cache.init_eager()` in pure split mode (`use_split_lookahead == 1`), never in hybrid mode (`== 2`).
 - **Incremental lookahead watermarks:** When returning `true` early mid-inner-loop in a memoized level cache (e.g., `U33[i12]` / `done_i13`), store `done = i13` (not `i13 + 1`) so subsequent sibling candidates finish populating that slice.
-- **`u8` 256-wrap decode:** In `W = 8` compressed `PairTables` and `FactoredTables` `u8` half-offsets, always guard `fac_wrap_len(start, end)` / wrap-decode behind a non-zero mask check (`mask != 0`) so `0` and `256` never alias.
+- **`u8` 256-wrap decode**: In `W = 8` compressed `PairTables` and `FactoredTables` `u8` half-offsets, always guard `fac_wrap_len(start, end)` / wrap-decode behind a non-zero mask check (`mask != 0`) so `0` and `256` never alias.
 - **DFS scheduling:** Keep `schedule(dynamic, 1)` in `deepen()`; batch chunking destroys load balance and delays `early_exit` on wide searches.
+- **Calculations done by hand**: Do not do **ANY** mathematical calculations by hand. Instead use `python3 -e` to run a small script to do them.
+- **Editing files**: For any file editing, use the native file editing tool in you harness to do all of the edits. For that matter, don't use `sed` to read segments of file either, use the native read tool.
+- **Temporary file placement**: Put all files you'll normally put in `/tmp` into `/tmp/qfind-rs` instead. This allows saving all temporary files for state when the system reboots.

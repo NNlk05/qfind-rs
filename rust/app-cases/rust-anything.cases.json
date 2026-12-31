@@ -2,7 +2,7 @@
   "schema": "rust-anything-cases/1",
   "cases": {
     "cli-help": {
-      "digest": "3a9f1f9ceef29971d7ca267cc331df8bee25f099ee82c6f6e32de99132ede1e1",
+      "digest": "4d6f2945aadfff4b70a9ed4008310db82f7086304d8e2cbe0e3cf1d8f7883159",
       "wild": []
     },
     "dump-disabled-mode": {
@@ -42,7 +42,7 @@
       "wild": []
     },
     "err-no-args": {
-      "digest": "dec4d751aef092419a6d0db2f2ec7a5173dc2167dd65ab048f2e4587fa2bedae",
+      "digest": "711491d9443f71cc5f9b98ea526518411f36c36fda9f1a63107852d19df668e4",
       "wild": []
     },
     "err-unknown-flag": {
@@ -102,7 +102,7 @@
       "wild": []
     },
     "regress-01-c5-w8-odd": {
-      "digest": "cc973c0c4d6640b202025aa31c51cf5f6b177b6ff554c8cd44dd7a129dc86a0d",
+      "digest": "7e8b3e3372b0f3a7f96cb3f03abf85d35dac0082b761f26158323816af19fcde",
       "wild": []
     },
     "regress-02-c4-w6-even": {
@@ -762,7 +762,7 @@
       "wild": []
     },
     "trap-150-r": {
-      "digest": "b0a54cfbfbbdad9bec31f5ecf33d84442e5a9e45d7dc6dc339aec931b02c8d50",
+      "digest": "249ae54172bcf90ec55e512195ed261f2136d4dc0631278246b23d4e3d69d004",
       "wild": []
     },
     "trap-151-r": {

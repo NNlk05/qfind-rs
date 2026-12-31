@@ -151,12 +151,9 @@ impl Config {
     }
 
     pub fn choose_table_mode(&mut self, width: usize) {
-        // Auto-select factored tables at `W >= 9` (faster and 10-50x smaller than pair tables even
-        // at `-t 1`), and also at `W = 8` when multi-threaded (avoids `PairTableWriter` contention
-        // while preserving `-t 1` `W = 8` pair-table ordering).
-        self.use_factored = self.table_mode == 2
-            || (self.table_mode == 0
-                && (width >= 9 || (width >= 8 && self.params[P_NUMTHREADS] > 1)));
+        // Auto-select factored tables at `W >= 8` for all thread counts (faster and
+        // 10-50x smaller than pair tables, including single-threaded W=8).
+        self.use_factored = self.table_mode == 2 || (self.table_mode == 0 && width >= 8);
         if self.use_factored && width < 4 {
             if self.table_mode == 2 {
                 eprintln!("Warning: factored tables need width >= 4; using per-pair tables.");
@@ -202,7 +199,6 @@ impl Config {
 }
 
 pub fn print_help() {
-    let cache_mb = (288i64 << SPLIT_CACHE_BITS) >> 20;
     print!(
         concat!(
             "Usage:    ./qfind -v <velocity> -w <width> -s <symmetry> [options...]\n",
@@ -246,15 +242,17 @@ pub fn print_help() {
             "                                from 25% faster to 60% slower depending on the\n",
             "                                search.\n",
             "  --tables <auto|pair|factored> lookup table representation (default: auto =\n",
-            "                                per-pair below width 10, factored from 10).\n",
+            "                                per-pair below width 8, factored from 8).\n",
             "                                factored needs a few MB instead of about 1.5 GB\n",
             "                                at width 10 (about 7x more per extra width) and\n",
-            "                                is about as fast or faster from width 10; per-pair\n",
+            "                                is about as fast or faster from width 8; per-pair\n",
             "                                is faster below.  Exhaustive either way.\n",
             "  --lookahead-method <auto|cone|split|hybrid>\n",
             "                                how the full lookahead test is computed (default:\n",
-            "                                auto = split from width 12, cone below).  All\n",
-            "                                give the same answers, so the search is the same;\n",
+            "                                auto = split from width 12, split at width 10-11\n",
+            "                                for slow speeds, cone below; high-speed width\n",
+            "                                10-11 factored searches also calibrate cone vs split).\n",
+            "                                All give the same answers, so the search is the same;\n",
             "                                only speed differs.  cone: whole rows (cost per\n",
             "                                test grows with width); split: low and high half\n",
             "                                rows joined on their 2 overlap bits (cost per test\n",
@@ -263,8 +261,8 @@ pub fn print_help() {
             "  --lookahead-budget <N>        hybrid: work units before switching to split\n",
             "                                (default: 256).\n",
             "  --split-cache-bits <N>        split and hybrid: 2^N cache entries per half,\n",
-            "                                shared by all threads (default: {} = {} MB).\n",
-            "                                Larger is faster at width 11 and above.\n",
+            "                                shared by all threads (default: 19 for widths 10-11,\n",
+            "                                21 for width 12, 22 otherwise).\n",
             "\n",
             "Memory options:\n",
             "  -c, --cache-mem <number>      allocate N megabytes per thread for a lookahead\n",
@@ -309,7 +307,7 @@ pub fn print_help() {
             "  For about 24% less table memory (and about 25% slower), recompile with\n",
             "  -DPACKLISTS.\n",
         ),
-        SPLIT_CACHE_BITS, cache_mb, QBITS, HASHBITS,
+        QBITS, HASHBITS,
     );
     #[cfg(target_os = "linux")]
     print!(concat!(

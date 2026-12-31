@@ -1,6 +1,6 @@
 # App replay
 
-Build: `./qfind`
+Build: `./rust/app/target/release/qfind`
 
 Passed: 341/341
 

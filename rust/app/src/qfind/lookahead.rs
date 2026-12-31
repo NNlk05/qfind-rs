@@ -27,6 +27,40 @@ const SPLIT_KEY_MASK: u64 = (1u64 << 48) - 1;
 /// `U33[i12]` continuation across all `row13` in `list13` (O7, O14).
 const DEAD_TABLE_PTR: *const u8 = ptr::without_provenance(1);
 
+/// Load `mask_u64s` (`1`, `2`, or `4` for `W <= 8`) mask words from a flat per-entry array.
+#[inline(always)]
+fn load_mask_words(src: &[u64], off: usize, mask_u64s: usize) -> [u64; 4] {
+    let mut m = [0u64; 4];
+    // SAFETY: Callers guarantee `off + mask_u64s <= src.len()`.
+    unsafe {
+        m[0] = *src.get_unchecked(off);
+        if mask_u64s >= 2 {
+            m[1] = *src.get_unchecked(off + 1);
+        }
+        if mask_u64s >= 4 {
+            m[2] = *src.get_unchecked(off + 2);
+            m[3] = *src.get_unchecked(off + 3);
+        }
+    }
+    m
+}
+
+/// Store `mask_u64s` (`1`, `2`, or `4` for `W <= 8`) mask words into a flat per-entry array.
+#[inline(always)]
+fn store_mask_words(dst: &mut [u64], off: usize, m: [u64; 4], mask_u64s: usize) {
+    // SAFETY: Callers guarantee `off + mask_u64s <= dst.len()`.
+    unsafe {
+        *dst.get_unchecked_mut(off) = m[0];
+        if mask_u64s >= 2 {
+            *dst.get_unchecked_mut(off + 1) = m[1];
+        }
+        if mask_u64s >= 4 {
+            *dst.get_unchecked_mut(off + 2) = m[2];
+            *dst.get_unchecked_mut(off + 3) = m[3];
+        }
+    }
+}
+
 #[inline(always)]
 fn prefetch_line(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
@@ -114,6 +148,61 @@ fn store_set_masked_relaxed(dst: &AlignedSet, val: &LocalSet, mut wm: u16) {
         let w = wm.trailing_zeros() as usize;
         wm &= wm - 1;
         dst.0[w].store(val.0[w], Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn u33_nibble_wide(b22: u64, u33: &[u64; 4]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vaddq_u64, vaddvq_u64, vandq_u64, vcgtq_u64, vdupq_n_u64, vld1q_u64,
+        };
+        const W01: [u64; 2] = [1, 2];
+        const W23: [u64; 2] = [4, 8];
+        // SAFETY: `u33` has four `u64`s, so both 128-bit loads are in bounds; NEON is
+        // mandatory on aarch64.
+        unsafe {
+            let b = vdupq_n_u64(b22);
+            let z = vdupq_n_u64(0);
+            let n01 = vcgtq_u64(vandq_u64(vld1q_u64(u33.as_ptr()), b), z);
+            let n23 = vcgtq_u64(vandq_u64(vld1q_u64(u33.as_ptr().add(2)), b), z);
+            let lo = vandq_u64(n01, vld1q_u64(W01.as_ptr()));
+            let hi = vandq_u64(n23, vld1q_u64(W23.as_ptr()));
+            vaddvq_u64(vaddq_u64(lo, hi))
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        u64::from((b22 & u33[0]) != 0)
+            | (u64::from((b22 & u33[1]) != 0) << 1)
+            | (u64::from((b22 & u33[2]) != 0) << 2)
+            | (u64::from((b22 & u33[3]) != 0) << 3)
+    }
+}
+
+#[inline(always)]
+fn u33_nibble_narrow(b22: u64, u33: &[u32; 4]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vaddvq_u32, vandq_u32, vcgtq_u32, vdupq_n_u32, vld1q_u32};
+        const WEIGHTS: [u32; 4] = [1, 2, 4, 8];
+        // SAFETY: `u33` has four `u32`s, so the 128-bit load is in bounds; NEON is mandatory
+        // on aarch64.
+        unsafe {
+            let b = vdupq_n_u32(b22 as u32);
+            let z = vdupq_n_u32(0);
+            let n = vcgtq_u32(vandq_u32(vld1q_u32(u33.as_ptr()), b), z);
+            u64::from(vaddvq_u32(vandq_u32(n, vld1q_u32(WEIGHTS.as_ptr()))))
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let b = b22 as u32;
+        u64::from((b & u33[0]) != 0)
+            | (u64::from((b & u33[1]) != 0) << 1)
+            | (u64::from((b & u33[2]) != 0) << 2)
+            | (u64::from((b & u33[3]) != 0) << 3)
     }
 }
 
@@ -835,8 +924,15 @@ impl L0SplitTable {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+union SplitU33Masks {
+    wide: [u64; 4],
+    narrow: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct SplitU33Entry {
-    u33: [u64; 4],
+    u33: SplitU33Masks,
     u33_any: u64,
     ov13_x4: u8,
     ov23: u8,
@@ -861,10 +957,9 @@ struct SplitU33Cache {
 }
 
 /// Self-keyed worker-local per-side union cache covering all `cand_half in 0..128` (`W <= 14`)
-/// and overlaps `v in 0..4` (O29c). Resetting on `(half_a, ctx)` change takes 8 `u64` stores.
+/// and overlaps `v in 0..4` (O29c). Resetting on key change takes 8 `u64` stores.
 struct SplitSideCache {
-    half_a: usize,
-    ctx: u64,
+    key: u64,
     ready: [[u64; 2]; 4],
     word_masks: [[u16; 128]; 4],
     unions: Box<[[LocalSet; 128]; 4]>,
@@ -873,8 +968,7 @@ struct SplitSideCache {
 impl SplitSideCache {
     fn new() -> Self {
         Self {
-            half_a: usize::MAX,
-            ctx: u64::MAX,
+            key: u64::MAX,
             ready: [[0u64; 2]; 4],
             word_masks: [[0u16; 128]; 4],
             unions: Box::new([[LocalSet::ZERO; 128]; 4]),
@@ -882,10 +976,9 @@ impl SplitSideCache {
     }
 
     #[inline(always)]
-    fn sync_key(&mut self, half_a: usize, ctx: u64) {
-        if self.half_a != half_a || self.ctx != ctx {
-            self.half_a = half_a;
-            self.ctx = ctx;
+    fn sync_key(&mut self, key: u64) {
+        if self.key != key {
+            self.key = key;
             self.ready = [[0u64; 2]; 4];
         }
     }
@@ -937,73 +1030,129 @@ impl SplitSideCache {
     }
 }
 
-/// 4-bit nibble -> 4x16-bit lane mask (`0x0000`/`0xFFFF` per lane) for branchless 16x16 outer
-/// products and intersections in packed `[u64; 4]` `U33[i12]` bitmatrices (`W <= 8` factored).
-const EXPAND_U16_MASK: [u64; 16] = [
-    0x0000_0000_0000_0000,
-    0x0000_0000_0000_FFFF,
-    0x0000_0000_FFFF_0000,
-    0x0000_0000_FFFF_FFFF,
-    0x0000_FFFF_0000_0000,
-    0x0000_FFFF_0000_FFFF,
-    0x0000_FFFF_FFFF_0000,
-    0x0000_FFFF_FFFF_FFFF,
-    0xFFFF_0000_0000_0000,
-    0xFFFF_0000_0000_FFFF,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_0000_FFFF_FFFF,
-    0xFFFF_FFFF_0000_0000,
-    0xFFFF_FFFF_0000_FFFF,
-    0xFFFF_FFFF_FFFF_0000,
-    0xFFFF_FFFF_FFFF_FFFF,
-];
+/// 8-bit -> 8x16-bit lane mask (`0x0000`/`0xFFFF` per lane), split into the low four lanes
+/// (`bits 0..3`) and high four lanes (`bits 4..7`) for the packed `U33` outer-product expansion.
+const EXPAND8_U16_MASK: [[u64; 2]; 256] = {
+    let mut table = [[0u64; 2]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut lo = 0u64;
+        let mut hi = 0u64;
+        let mut i = 0usize;
+        while i < 4 {
+            if ((b >> i) & 1) != 0 {
+                lo |= 0xFFFFu64 << (16 * i);
+            }
+            if ((b >> (i + 4)) & 1) != 0 {
+                hi |= 0xFFFFu64 << (16 * i);
+            }
+            i += 1;
+        }
+        table[b] = [lo, hi];
+        b += 1;
+    }
+    table
+};
 
-/// Private per-worker L2-resident direct-mapped cache for `W = 8` factored lookahead (`b_c5_w8`),
-/// packing the full 16x16 `U33[i12]` bitmatrix into `[u64; 4]` (32 B/slot, `320 KiB` total).
-const FAC_W8_U33_BITS: usize = 13;
-const FAC_W8_U33_LEN: usize = 1usize << FAC_W8_U33_BITS;
-const FAC_W8_U33_SHIFT: u32 = (64 - FAC_W8_U33_BITS) as u32;
+/// Expand the four 16-bit lanes of `ml_pk` x `mh_pk` into a packed 16x16 bitmatrix:
+/// each lane `k` contributes `ml_lane x mh_lane` (a 16x16 outer product) ORed into the result.
+#[inline(always)]
+fn expand_outer_u16(ml_pk: u64, mh_pk: u64) -> [u64; 4] {
+    let k = 0x0001_0001_0001_0001u64;
+    let mut out = [0u64; 4];
 
-struct FacW8U33Cache {
-    keys: Box<[u64]>,
-    vals: Box<[[u64; 4]]>,
+    let rep0 = (ml_pk & 0xFFFF).wrapping_mul(k);
+    let h0 = (mh_pk & 0xFFFF) as usize;
+    // SAFETY: `h0 & 0xFF < 256` and `h0 >> 8 <= 0xFF < 256`.
+    let (l0, u0) = unsafe {
+        (
+            *EXPAND8_U16_MASK.get_unchecked(h0 & 0xFF),
+            *EXPAND8_U16_MASK.get_unchecked(h0 >> 8),
+        )
+    };
+    out[0] = rep0 & l0[0];
+    out[1] = rep0 & l0[1];
+    out[2] = rep0 & u0[0];
+    out[3] = rep0 & u0[1];
+
+    let rep1 = ((ml_pk >> 16) & 0xFFFF).wrapping_mul(k);
+    let h1 = ((mh_pk >> 16) & 0xFFFF) as usize;
+    // SAFETY: `h1 & 0xFF < 256` and `h1 >> 8 <= 0xFF < 256`.
+    let (l1, u1) = unsafe {
+        (
+            *EXPAND8_U16_MASK.get_unchecked(h1 & 0xFF),
+            *EXPAND8_U16_MASK.get_unchecked(h1 >> 8),
+        )
+    };
+    out[0] |= rep1 & l1[0];
+    out[1] |= rep1 & l1[1];
+    out[2] |= rep1 & u1[0];
+    out[3] |= rep1 & u1[1];
+
+    let rep2 = ((ml_pk >> 32) & 0xFFFF).wrapping_mul(k);
+    let h2 = ((mh_pk >> 32) & 0xFFFF) as usize;
+    // SAFETY: `h2 & 0xFF < 256` and `h2 >> 8 <= 0xFF < 256`.
+    let (l2, u2) = unsafe {
+        (
+            *EXPAND8_U16_MASK.get_unchecked(h2 & 0xFF),
+            *EXPAND8_U16_MASK.get_unchecked(h2 >> 8),
+        )
+    };
+    out[0] |= rep2 & l2[0];
+    out[1] |= rep2 & l2[1];
+    out[2] |= rep2 & u2[0];
+    out[3] |= rep2 & u2[1];
+
+    let rep3 = ((ml_pk >> 48) & 0xFFFF).wrapping_mul(k);
+    let h3 = ((mh_pk >> 48) & 0xFFFF) as usize;
+    // SAFETY: `h3 & 0xFF < 256` and `h3 >> 8 <= 0xFF < 256`.
+    let (l3, u3) = unsafe {
+        (
+            *EXPAND8_U16_MASK.get_unchecked(h3 & 0xFF),
+            *EXPAND8_U16_MASK.get_unchecked(h3 >> 8),
+        )
+    };
+    out[0] |= rep3 & l3[0];
+    out[1] |= rep3 & l3[1];
+    out[2] |= rep3 & u3[0];
+    out[3] |= rep3 & u3[1];
+
+    out
 }
 
-impl FacW8U33Cache {
-    fn new() -> Self {
-        Self {
-            keys: vec![u64::MAX; FAC_W8_U33_LEN].into_boxed_slice(),
-            vals: vec![[0u64; 4]; FAC_W8_U33_LEN].into_boxed_slice(),
-        }
-    }
+/// Test whether the packed 16x16 bitmatrix `u` intersects `b_l x b_h` (with `b_l` replicated
+/// across the four 16-bit lanes in `b_l_rep`).
+#[inline(always)]
+fn intersects_outer_u16(u0: u64, u1: u64, u2: u64, u3: u64, b_l_rep: u64, b_h: u16) -> bool {
+    let h = usize::from(b_h);
+    // SAFETY: `h & 0xFF < 256` and `h >> 8 <= 0xFF < 256`.
+    let (lo, hi) = unsafe {
+        (
+            *EXPAND8_U16_MASK.get_unchecked(h & 0xFF),
+            *EXPAND8_U16_MASK.get_unchecked(h >> 8),
+        )
+    };
+    let acc = (u0 & lo[0]) | (u1 & lo[1]) | (u2 & hi[0]) | (u3 & hi[1]);
+    (acc & b_l_rep) != 0
+}
 
-    #[inline(always)]
-    fn slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> FAC_W8_U33_SHIFT) as usize
-    }
+/// One `(mh, ml)` outer-product rectangle of a per-`i12` `U33` union (`next` links the i12 list).
+#[derive(Clone, Copy)]
+struct U33Rect {
+    mh: u64,
+    ml: u32,
+    next: u32,
+}
 
-    #[inline(always)]
-    fn get(&self, key: u64) -> Option<[u64; 4]> {
-        let s = Self::slot(key);
-        // SAFETY: `s < FAC_W8_U33_LEN == self.keys.len() == self.vals.len()`.
-        unsafe {
-            if *self.keys.get_unchecked(s) == key {
-                Some(*self.vals.get_unchecked(s))
-            } else {
-                None
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn put(&mut self, key: u64, val: [u64; 4]) {
-        let s = Self::slot(key);
-        // SAFETY: `s < FAC_W8_U33_LEN == self.keys.len() == self.vals.len()`.
-        unsafe {
-            *self.keys.get_unchecked_mut(s) = key;
-            *self.vals.get_unchecked_mut(s) = val;
-        }
-    }
+/// Per-`i12` hoisted `p22` pair indices, lane masks, and union filters (fixed per level).
+#[derive(Clone, Copy, Default)]
+struct P22Info {
+    any_h: u64,
+    any_l: u32,
+    p22l: u16,
+    p22h: u16,
+    l_ov: [u32; 4],
+    h_ov: [u64; 4],
 }
 
 struct LookaheadLevel {
@@ -1019,6 +1168,13 @@ struct LookaheadLevel {
     row_b2: u16,
     row_c1: u16,
     row_c2: u16,
+    /// Pre-shifted `W = 7` Kronecker half-pair bases for `(row_a1, row_a2)` (`p_l << 3`,
+    /// `p_h << 4`), fixed across sibling candidates.
+    bk_l_base: usize,
+    bk_h_base: usize,
+    /// `table_mask(row_a1, row_a2)` bitset cached per level for `W = 7`; a candidate whose bit
+    /// is clear has an empty bucket (skip the Kronecker lookup entirely).
+    w7_t11: [u64; 2],
     /// High-water marks eliminating per-level `memset` on `tables22_pair`, `tables23_pair`,
     /// `done_i13`, `u33_nonempty_h`, `u33_nonempty_l`.
     init_i12: u16,
@@ -1036,18 +1192,25 @@ struct LookaheadLevel {
     list13_pair: (*const u8, usize),
     list12: Vec<u16>,
     list13: Vec<u16>,
+    /// Per-`i12` `(low_ov16, high_ov16)` masks and packed `(p22l | p22h << 16)` pair indices for
+    /// the packed `U33` path (precomputed once per level in `built1`).
+    list12_p22_pk: Vec<[u64; 2]>,
+    list12_p22_base: Vec<u32>,
     tables22_pair: Vec<*const u8>,
-    /// Per-level cached `table_mask(row_b2, row12)` for `W <= 8` (lazily populated per `i12`,
-    /// reused across sibling candidates).
-    t22_masks_pair: Vec<[u64; 4]>,
+    /// Per-level cached `table_mask(row_b2, row12)` for `W <= 8`, flat with stride
+    /// `pair_mask_u64s(width)` (`1` `u64` per `i12` at `W = 6`, `2` at `W = 7`).
+    t22_masks_pair: Vec<u64>,
     t22_ready: [u64; 4],
     tables23_pair: Vec<*const u8>,
     u33_bits: Vec<u64>,
+    u33_rects: Vec<U33Rect>,
+    u33_rect_head: Vec<u32>,
+    p22_info: Vec<P22Info>,
     u33_nonempty_h: Vec<u64>,
     u33_nonempty_l: Vec<u64>,
     done_i13: Vec<u16>,
     list12_filt_u8: Vec<u8>,
-    t23_masks_pair: Vec<[u64; 4]>,
+    t23_masks_pair: Vec<u64>,
     valid11_pair: [u64; 4],
     dead11_pair: [u64; 4],
     mask12_bits: [u64; 4],
@@ -1068,6 +1231,9 @@ impl Default for LookaheadLevel {
             row_b2: 0,
             row_c1: 0,
             row_c2: 0,
+            bk_l_base: 0,
+            bk_h_base: 0,
+            w7_t11: [0u64; 2],
             init_i12: 0,
             init_i13: 0,
             last_hit_i12: 0,
@@ -1083,11 +1249,16 @@ impl Default for LookaheadLevel {
             list13_pair: (ptr::null(), 0),
             list12: Vec::new(),
             list13: Vec::new(),
+            list12_p22_pk: Vec::new(),
+            list12_p22_base: Vec::new(),
             tables22_pair: Vec::new(),
             t22_masks_pair: Vec::new(),
             t22_ready: [0u64; 4],
             tables23_pair: Vec::new(),
             u33_bits: Vec::new(),
+            u33_rects: Vec::new(),
+            u33_rect_head: Vec::new(),
+            p22_info: Vec::new(),
             u33_nonempty_h: Vec::new(),
             u33_nonempty_l: Vec::new(),
             done_i13: Vec::new(),
@@ -1116,8 +1287,8 @@ struct SplitLevel {
     single13_h: u8,
     low_a: usize,
     high_a: usize,
-    low_mask_base: usize,
-    high_mask_base: usize,
+    low_mask_ptr: *const u8,
+    high_mask_ptr: *const u8,
     ctx_l: u64,
     ctx_h: u64,
     ctx_l_prefix: u64,
@@ -1148,8 +1319,8 @@ impl Default for SplitLevel {
             single13_h: 0,
             low_a: 0,
             high_a: 0,
-            low_mask_base: 0,
-            high_mask_base: 0,
+            low_mask_ptr: ptr::null(),
+            high_mask_ptr: ptr::null(),
             ctx_l: 0,
             ctx_h: 0,
             ctx_l_prefix: 0,
@@ -1224,7 +1395,7 @@ pub struct WorkerScratch {
     la_lists22_pair: Vec<(*const u8, usize)>,
     split_side_caches: Vec<Option<Box<[SplitSideCache; 2]>>>,
     l0_split: Option<[L0SplitTable; 2]>,
-    fac_w8_u33_cache: Option<Box<FacW8U33Cache>>,
+    hybrid_use_split: bool,
     pub level_decode_bufs: Vec<Box<[u16]>>,
     pub cache: super::sys::AlignedBuf<CacheEntry>,
     pub cache_mask: usize,
@@ -1280,7 +1451,7 @@ impl WorkerScratch {
             },
             split_side_caches: Vec::new(),
             l0_split: None,
-            fac_w8_u33_cache: None,
+            hybrid_use_split: false,
             level_decode_bufs: Vec::new(),
             cache,
             cache_mask: cache_size.saturating_sub(1),
@@ -1338,20 +1509,26 @@ impl WorkerScratch {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn ensure_split_level(&mut self, level: usize) {
         if level >= self.split_levels.len() {
-            let mut ncap = if self.split_levels.is_empty() {
-                64
-            } else {
-                self.split_levels.len()
-            };
-            while ncap <= level {
-                ncap *= 2;
-            }
-            self.split_levels.resize_with(ncap, SplitLevel::default);
-            self.split_side_caches.resize_with(ncap, || None);
+            self.grow_split_levels(level);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_split_levels(&mut self, level: usize) {
+        let mut ncap = if self.split_levels.is_empty() {
+            64
+        } else {
+            self.split_levels.len()
+        };
+        while ncap <= level {
+            ncap *= 2;
+        }
+        self.split_levels.resize_with(ncap, SplitLevel::default);
+        self.split_side_caches.resize_with(ncap, || None);
     }
 
     #[inline]
@@ -1404,7 +1581,7 @@ fn look_ahead_cone_w<const W: usize, const DEPTH: u8, const BUDGETED: bool>(
     cand_row: usize,
     row_phase: usize,
 ) -> i32 {
-    if phases.triple_off[row_phase] == phases.period {
+    if phases.is_c3_phase(row_phase) {
         if tables.use_factored {
             look_ahead_c3_factored_w::<W, DEPTH, BUDGETED>(
                 tables, phases, budget, scratch, path_rows, cand_row, row_phase,
@@ -1443,7 +1620,7 @@ fn look_ahead_pair_cone_w<
     cand_row: usize,
     row_phase: usize,
 ) -> i32 {
-    if phases.triple_off[row_phase] == phases.period {
+    if phases.is_c3_phase(row_phase) {
         look_ahead_c3_pair_w::<W, DEPTH, BUDGETED, PREBUILT>(
             tables, phases, budget, scratch, memusage, path_rows, cand_row, row_phase,
         )
@@ -1644,6 +1821,70 @@ fn look_ahead_depth3_uncached(
             ),
         },
         2 => {
+            if scratch.hybrid_use_split {
+                return match tables.width {
+                    10 => look_ahead_split_inner_w::<10>(
+                        tables,
+                        phases,
+                        split_cache,
+                        scratch,
+                        path_rows,
+                        cand_row,
+                        row_phase,
+                        true,
+                    ),
+                    11 => look_ahead_split_inner_w::<11>(
+                        tables,
+                        phases,
+                        split_cache,
+                        scratch,
+                        path_rows,
+                        cand_row,
+                        row_phase,
+                        true,
+                    ),
+                    12 => look_ahead_split_inner_w::<12>(
+                        tables,
+                        phases,
+                        split_cache,
+                        scratch,
+                        path_rows,
+                        cand_row,
+                        row_phase,
+                        true,
+                    ),
+                    13 => look_ahead_split_inner_w::<13>(
+                        tables,
+                        phases,
+                        split_cache,
+                        scratch,
+                        path_rows,
+                        cand_row,
+                        row_phase,
+                        true,
+                    ),
+                    14 => look_ahead_split_inner_w::<14>(
+                        tables,
+                        phases,
+                        split_cache,
+                        scratch,
+                        path_rows,
+                        cand_row,
+                        row_phase,
+                        true,
+                    ),
+                    _ => look_ahead_split_inner_w::<0>(
+                        tables,
+                        phases,
+                        split_cache,
+                        scratch,
+                        path_rows,
+                        cand_row,
+                        row_phase,
+                        true,
+                    ),
+                };
+            }
             let r = look_ahead_cone_dispatch_w::<3, true, false>(
                 tables,
                 phases,
@@ -1657,6 +1898,7 @@ fn look_ahead_depth3_uncached(
             if r >= 0 {
                 r != 0
             } else {
+                scratch.hybrid_use_split = true;
                 match tables.width {
                     10 => look_ahead_split_inner_w::<10>(
                         tables,
@@ -1877,7 +2119,7 @@ pub(crate) fn look_ahead_cached<const W: usize, const PREBUILT: bool, const FACT
         let row_c2 = usize::from(path_rows[cand_row - t]);
 
         let (cache_t11_fac, cache_t11_pair) = if FACTORED {
-            let fac = tables.factored.as_ref().expect("factored tables");
+            let fac = tables.factored_ref();
             (fac.table_ref_w::<W>(row_a1, row_a2), ptr::null())
         } else {
             let pt = tables.pair.as_ref().expect("pair tables");
@@ -1946,7 +2188,7 @@ pub(crate) fn look_ahead_cached<const W: usize, const PREBUILT: bool, const FACT
 
     let cand = usize::from(path_rows[cand_row]);
     let (ok11, id11) = if FACTORED {
-        let fac = tables.factored.as_ref().expect("factored tables");
+        let fac = tables.factored_ref();
         let id = ((u64::from(t11_fac) << 16) | (cand as u64)) + 1;
         (fac.has_row(t11_fac, cand), id)
     } else {
@@ -2185,7 +2427,7 @@ fn look_ahead_reference_oracle(
                 for i23 in 0..len23 {
                     let row23 = usize::from(scratch.ref_decode[4][i23]);
                     if tables.use_factored {
-                        let fac = tables.factored.as_ref().expect("factored tables");
+                        let fac = tables.factored_ref();
                         let t33 = fac.table_ref(row13, row23);
                         for &r22 in scratch.ref_decode[3].iter().take(len22) {
                             if fac.has_row(t33, usize::from(r22)) {
@@ -2238,10 +2480,10 @@ fn half_bucket_ptr(rows_base: &[u8], offs: &[u8], mask: u8, result: usize) -> (*
 /// to decoding the (non-empty) bucket of `table22`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn w7_bucket_mask(
+fn w7_bucket_mask_bases(
     pt: &PairTables,
-    row_b2: usize,
-    row12: usize,
+    p_l3: usize,
+    p_h4: usize,
     r11: usize,
     table22: *const u8,
     word_idx: usize,
@@ -2249,7 +2491,7 @@ fn w7_bucket_mask(
     fast_bk: bool,
 ) -> (u64, u64) {
     if fast_bk {
-        pt.kronecker_bkmask_w7(row_b2, row12, r11)
+        pt.kronecker_bkmask_w7_bases(p_l3, p_h4, r11)
     } else {
         // SAFETY: Caller guarantees `table22` is a valid `W = 7` table pointer and bit
         // `r11 & 63` is set in `mask_word`.
@@ -2281,7 +2523,7 @@ pub fn look_ahead_pair_w<const W: usize, const PREBUILT: bool>(
     row_phase: usize,
     has_more_siblings: bool,
 ) -> bool {
-    let res = if phases.triple_off[row_phase] == phases.period {
+    let res = if phases.is_c3_phase(row_phase) {
         look_ahead_c3_pair_w::<W, 3, false, PREBUILT>(
             tables, phases, -1, scratch, memusage, path_rows, cand_row, row_phase,
         ) != 0
@@ -2323,11 +2565,11 @@ pub fn look_ahead_pair_w<const W: usize, const PREBUILT: bool>(
                     }
                 } else if W == 7 {
                     let (m0, m1) = if PREBUILT || pt.has_w7_bkmask() {
-                        pt.kronecker_bkmask_w7(
-                            usize::from(lvl.row_a1),
-                            usize::from(lvl.row_a2),
-                            cand,
-                        )
+                        let bit = 1u64 << (cand & 63);
+                        if (lvl.w7_t11[cand >> 6] & bit) == 0 {
+                            return false;
+                        }
+                        pt.kronecker_bkmask_w7_bases(lvl.bk_l_base, lvl.bk_h_base, cand)
                     } else {
                         let s = pt.bucket_entries_u8_w::<7>(t11, cand);
                         let mut m0 = 0u64;
@@ -2338,11 +2580,12 @@ pub fn look_ahead_pair_w<const W: usize, const PREBUILT: bool>(
                             m0 |= bit & !hi;
                             m1 |= bit & hi;
                         }
+                        if (m0 | m1) == 0 {
+                            return false;
+                        }
                         (m0, m1)
                     };
-                    if (m0 | m1) == 0 {
-                        false
-                    } else if ((m0 & lvl.valid11_pair[0]) | (m1 & lvl.valid11_pair[1])) != 0 {
+                    if ((m0 & lvl.valid11_pair[0]) | (m1 & lvl.valid11_pair[1])) != 0 {
                         true
                     } else {
                         let a0 = m0 & !lvl.dead11_pair[0];
@@ -2470,16 +2713,13 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
     let row_c1 = usize::from(lvl.row_c1);
     let row_c2 = usize::from(lvl.row_c2);
     let row13_known = lvl.row13_known;
-    let (l12_ptr, l12_len) = if lvl.list12_use_filt {
+    let (l12_ptr, l12_len) = if W == 6 || W == 7 || lvl.list12_use_filt {
         (lvl.list12_filt_u8.as_ptr(), lvl.list12_filt_u8.len())
     } else {
         lvl.list12_pair
     };
     let (l13_ptr, l13_len) = lvl.list13_pair;
     debug_assert!(l12_len > 0 && l13_len > 0);
-    if l12_len == 0 || l13_len == 0 {
-        return false;
-    }
 
     let mask_u64s = pair_mask_u64s(W);
     let u33_base = lvl.u33_bits.as_mut_ptr();
@@ -2487,7 +2727,7 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
     let t22_masks_pair = lvl.t22_masks_pair.as_mut_slice();
     let t22_ready = &mut lvl.t22_ready;
     let t23_masks_pair = lvl.t23_masks_pair.as_slice();
-    let use_t23_masks = lvl.list12_use_filt;
+    let use_t23_masks = W == 6 || W == 7 || lvl.list12_use_filt;
     let last_hit_slot = &mut lvl.last_hit_i12;
     let unmerged_slot = &mut lvl.unmerged_i12;
     let valid11 = &mut lvl.valid11_pair;
@@ -2505,8 +2745,11 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
         if table22 != DEAD_TABLE_PTR {
             // SAFETY: `i12 < l12_len` and `l12_ptr` points into immutable arena or `list12_filt_u8`.
             let row12 = usize::from(unsafe { *l12_ptr.add(i12) });
-            let t22_mask = if W == U8_MAX_WIDTH {
-                debug_assert!(i12 < t22_masks_pair.len() && i12 < 256);
+            let t22_mask = if W == 6 || W == 7 {
+                debug_assert!(i12 * mask_u64s + mask_u64s <= t22_masks_pair.len());
+                load_mask_words(t22_masks_pair, i12 * mask_u64s, mask_u64s)
+            } else if W != 0 && W <= U8_MAX_WIDTH {
+                debug_assert!(i12 < 256);
                 let rword = i12 >> 6;
                 let rbit = 1u64 << (i12 & 63);
                 if (t22_ready[rword] & rbit) == 0 {
@@ -2518,13 +2761,13 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
                         build_scratch,
                         memusage,
                     );
-                    // SAFETY: `i12 < t22_masks_pair.len() == eff_l12_len == l12_len`.
-                    unsafe { *t22_masks_pair.get_unchecked_mut(i12) = m };
+                    // SAFETY: `i12 * mask_u64s + mask_u64s <= t22_masks_pair.len()`.
+                    store_mask_words(t22_masks_pair, i12 * mask_u64s, m, mask_u64s);
                     t22_ready[rword] |= rbit;
                     m
                 } else {
-                    // SAFETY: `i12 < t22_masks_pair.len()` as asserted above.
-                    unsafe { *t22_masks_pair.get_unchecked(i12) }
+                    // SAFETY: `i12 * mask_u64s + mask_u64s <= t22_masks_pair.len()`.
+                    load_mask_words(t22_masks_pair, i12 * mask_u64s, mask_u64s)
                 }
             } else {
                 pt.table_mask_only_p::<W, PREBUILT>(
@@ -2625,6 +2868,8 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
                     } else if W == 7 {
                         // SAFETY: `u33_ptr` is valid for 2 words.
                         let (u0, u1) = unsafe { (*u33_ptr, *u33_ptr.add(1)) };
+                        let p_l3 = ((row_b2 & 15) << 7) | ((row12 & 15) << 3);
+                        let p_h4 = ((row_b2 >> 2) << 9) | ((row12 >> 2) << 4);
                         for k in 0..2usize {
                             let mut h = hit11[k];
                             let tm = t22_mask[k];
@@ -2632,8 +2877,8 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
                                 let bit = h.trailing_zeros() as usize;
                                 h &= h - 1;
                                 let r11 = (k << 6) | bit;
-                                let (bk0, bk1) = w7_bucket_mask(
-                                    pt, row_b2, row12, r11, table22, k, tm, fast_bk_w7,
+                                let (bk0, bk1) = w7_bucket_mask_bases(
+                                    pt, p_l3, p_h4, r11, table22, k, tm, fast_bk_w7,
                                 );
                                 if ((bk0 & u0) | (bk1 & u1)) != 0 {
                                     valid11[k] |= 1u64 << bit;
@@ -2716,14 +2961,16 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
                     } else if W == 7 {
                         let mut m0 = 0u64;
                         let mut m1 = 0u64;
+                        let p_l3 = ((row_b2 & 15) << 7) | ((row12 & 15) << 3);
+                        let p_h4 = ((row_b2 >> 2) << 9) | ((row12 >> 2) << 4);
                         for k in 0..2usize {
                             let mut h = hit11[k];
                             let tm = t22_mask[k];
                             while h != 0 {
                                 let r11 = (k << 6) | (h.trailing_zeros() as usize);
                                 h &= h - 1;
-                                let (bk0, bk1) = w7_bucket_mask(
-                                    pt, row_b2, row12, r11, table22, k, tm, fast_bk_w7,
+                                let (bk0, bk1) = w7_bucket_mask_bases(
+                                    pt, p_l3, p_h4, r11, table22, k, tm, fast_bk_w7,
                                 );
                                 m0 |= bk0;
                                 m1 |= bk1;
@@ -2788,15 +3035,17 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
                     while done < l13_len {
                         let i13 = done;
                         done += 1;
-                        let m23 = if use_t23_masks {
-                            // SAFETY: `i13 < l13_len <= t23_masks_pair.len()`.
-                            let m = unsafe { *t23_masks_pair.get_unchecked(i13) };
-                            if ((m[row12 >> 6] >> (row12 & 63)) & 1) == 0 {
+                        let m23_word = if use_t23_masks {
+                            // SAFETY: `i13 * mask_u64s + (row12 >> 6) < l13_len * mask_u64s`.
+                            let m = unsafe {
+                                *t23_masks_pair.get_unchecked(i13 * mask_u64s + (row12 >> 6))
+                            };
+                            if ((m >> (row12 & 63)) & 1) == 0 {
                                 continue;
                             }
                             m
                         } else {
-                            [0u64; 4]
+                            0u64
                         };
                         let row13 = if row13_known {
                             row_c1
@@ -2840,20 +3089,20 @@ fn look_ahead_pair_built1_w<const W: usize, const PREBUILT: bool>(
                             // SAFETY: `table23` is valid and bit `row12` is set in `m23`.
                             let list23 = unsafe {
                                 if W == 6 {
-                                    pt.bucket_entries_u8_nonempty_w6(table23, row12, m23[0])
+                                    pt.bucket_entries_u8_nonempty_w6(table23, row12, m23_word)
                                 } else if W == 7 {
                                     pt.bucket_entries_u8_nonempty_w7(
                                         table23,
                                         row12,
                                         row12 >> 6,
-                                        m23[row12 >> 6],
+                                        m23_word,
                                     )
                                 } else {
                                     pt.bucket_entries_u8_nonempty_w8(
                                         table23,
                                         row12,
                                         row12 >> 6,
-                                        m23[row12 >> 6],
+                                        m23_word,
                                     )
                                 }
                             };
@@ -2963,7 +3212,7 @@ pub fn look_ahead_factored_w<const W: usize>(
     cand_row: usize,
     row_phase: usize,
 ) -> bool {
-    let res = if phases.triple_off[row_phase] == phases.period {
+    let res = if phases.is_c3_phase(row_phase) {
         look_ahead_c3_factored_w::<W, 3, false>(
             tables, phases, -1, scratch, path_rows, cand_row, row_phase,
         ) != 0
@@ -2972,7 +3221,7 @@ pub fn look_ahead_factored_w<const W: usize>(
         unsafe {
             let lvl = scratch.la_levels.get_unchecked(cand_row);
             lvl.built0 && {
-                let fac = tables.factored.as_ref().expect("factored tables");
+                let fac = tables.factored_ref();
                 let lr = fac_low_result_bits(W);
                 let hr = fac_high_result_bits(W);
                 let table11 = lvl.table11_fac;
@@ -3013,6 +3262,36 @@ pub fn look_ahead_factored_w<const W: usize>(
     res
 }
 
+/// Fast inline common-mask rejection for already-built split levels: avoids the out-of-line
+/// `look_ahead_split_inner_w` call frame on the ~78% of candidate tests whose overlap mask is
+/// empty. Returns `false` when the level is not built yet (the inner path handles the build).
+#[inline(always)]
+fn split_common_is_zero<const W: usize>(
+    scratch: &WorkerScratch,
+    path_rows: &[Row],
+    cand_row: usize,
+) -> bool {
+    if W == 0 || cand_row >= scratch.split_levels.len() {
+        return false;
+    }
+    // SAFETY: `cand_row < scratch.split_levels.len()` checked above.
+    let sl = unsafe { scratch.split_levels.get_unchecked(cand_row) };
+    if !sl.built {
+        return false;
+    }
+    debug_assert!(cand_row < path_rows.len());
+    // SAFETY: `cand_row` is a valid row index supplied by the search path.
+    let cand = usize::from(unsafe { *path_rows.get_unchecked(cand_row) });
+    let lr = fac_low_result_bits(W);
+    let rm = (1usize << lr) - 1;
+    let cand_low = cand & rm;
+    let cand_high = cand >> lr;
+    // SAFETY: `split_build_w` set both mask pointers into immutable `FactoredTables` buffers
+    // and `cand_low`/`cand_high` stay below `2^result_bits`.
+    let common = unsafe { *sl.low_mask_ptr.add(cand_low) & *sl.high_mask_ptr.add(cand_high) };
+    common == 0
+}
+
 /// `const W`-specialized depth-3 split-cone lookahead entrypoint (O4).
 #[inline(always)]
 #[expect(
@@ -3030,6 +3309,20 @@ pub fn look_ahead_split_w<const W: usize>(
     row_phase: usize,
     has_more_siblings: bool,
 ) -> bool {
+    if split_common_is_zero::<W>(scratch, path_rows, cand_row) {
+        #[cfg(feature = "la-verify")]
+        {
+            let expected = look_ahead_reference_oracle(
+                tables, phases, 3, scratch, memusage, path_rows, cand_row, row_phase,
+            );
+            assert!(
+                !expected,
+                "la-verify mismatch (split precheck W={W}): cand_row={cand_row} row_phase={row_phase} cand={}",
+                path_rows[cand_row],
+            );
+        }
+        return false;
+    }
     let res = look_ahead_split_inner_w::<W>(
         tables,
         phases,
@@ -3121,6 +3414,21 @@ fn look_ahead_fast_pair_w<
         lvl.row_b2 = row_b2 as u16;
         lvl.row_c1 = row_c1 as u16;
         lvl.row_c2 = row_c2 as u16;
+        if w == 7 {
+            let p_l = ((row_a1 & 15) << 4) | (row_a2 & 15);
+            let p_h = ((row_a1 >> 2) << 5) | (row_a2 >> 2);
+            lvl.bk_l_base = p_l << 3;
+            lvl.bk_h_base = p_h << 4;
+            let m = pt.table_mask_only_p::<7, PREBUILT>(
+                row_a1,
+                row_a2,
+                &tables.rule_eval,
+                &tables.row_order,
+                build_scratch,
+                memusage,
+            );
+            lvl.w7_t11 = [m[0], m[1]];
+        }
         lvl.built0 = true;
     }
 
@@ -3147,7 +3455,11 @@ fn look_ahead_fast_pair_w<
             (ptr::null(), m0.count_ones() as usize)
         } else if w == 7 {
             let (m0, m1) = if fast_bk_w7 {
-                pt.kronecker_bkmask_w7(usize::from(lvl.row_a1), usize::from(lvl.row_a2), cand)
+                let bit = 1u64 << (cand & 63);
+                if (lvl.w7_t11[cand >> 6] & bit) == 0 {
+                    return 0;
+                }
+                pt.kronecker_bkmask_w7_bases(lvl.bk_l_base, lvl.bk_h_base, cand)
             } else {
                 let s = pt.bucket_entries_u8_w::<7>(table11, cand);
                 let mut m0 = 0u64;
@@ -3158,11 +3470,11 @@ fn look_ahead_fast_pair_w<
                     m0 |= bit & !hi;
                     m1 |= bit & hi;
                 }
+                if (m0 | m1) == 0 {
+                    return 0;
+                }
                 (m0, m1)
             };
-            if (m0 | m1) == 0 {
-                return 0;
-            }
             mask11[0] = m0;
             mask11[1] = m1;
             (ptr::null(), (m0.count_ones() + m1.count_ones()) as usize)
@@ -3253,8 +3565,9 @@ fn look_ahead_fast_pair_w<
             && l13.1 > 0
         {
             let mask_u64s = pair_mask_u64s(w);
-            if lvl.t23_masks_pair.len() < l13.1 {
-                lvl.t23_masks_pair.resize(l13.1, [0u64; 4]);
+            let need = l13.1 * mask_u64s;
+            if lvl.t23_masks_pair.len() < need {
+                lvl.t23_masks_pair.resize(need, 0);
             }
             let mut any_r12 = [0u64; 4];
             for i13 in 0..l13.1 {
@@ -3264,23 +3577,45 @@ fn look_ahead_fast_pair_w<
                     // SAFETY: `i13 < l13.1` and `l13.0` points into the immutable arena (`w <= 8`).
                     unsafe { usize::from(*l13.0.add(i13)) }
                 };
-                let m23 = pt.table_mask_only_p::<W, PREBUILT>(
-                    row_c2,
-                    row13,
-                    &tables.rule_eval,
-                    &tables.row_order,
-                    build_scratch,
-                    memusage,
-                );
-                // SAFETY: `i13 < l13.1 <= lvl.t23_masks_pair.len()`.
+                let m23 = if PREBUILT && (W == 6 || W == 7) {
+                    let m2 = pt.prebuilt_pair_mask_w67::<W>(row_c2, row13);
+                    [m2[0], m2[1], 0, 0]
+                } else {
+                    pt.table_mask_only_p::<W, PREBUILT>(
+                        row_c2,
+                        row13,
+                        &tables.rule_eval,
+                        &tables.row_order,
+                        build_scratch,
+                        memusage,
+                    )
+                };
+                // SAFETY: `i13 * mask_u64s + mask_u64s <= need <= lvl.t23_masks_pair.len()`.
                 unsafe {
-                    *lvl.t23_masks_pair.get_unchecked_mut(i13) = m23;
-                }
-                for k in 0..mask_u64s {
-                    any_r12[k] |= m23[k];
+                    let dst = lvl.t23_masks_pair.as_mut_ptr().add(i13 * mask_u64s);
+                    if mask_u64s == 1 {
+                        *dst = m23[0];
+                        any_r12[0] |= m23[0];
+                    } else if mask_u64s == 2 {
+                        *dst = m23[0];
+                        *dst.add(1) = m23[1];
+                        any_r12[0] |= m23[0];
+                        any_r12[1] |= m23[1];
+                    } else {
+                        for k in 0..mask_u64s {
+                            *dst.add(k) = m23[k];
+                            any_r12[k] |= m23[k];
+                        }
+                    }
                 }
             }
             lvl.list12_filt_u8.clear();
+            let need_cap = if w <= 6 { 1usize << w } else { l12_pair.1 };
+            if lvl.list12_filt_u8.capacity() < need_cap {
+                lvl.list12_filt_u8.reserve(need_cap);
+            }
+            let filt_ptr = lvl.list12_filt_u8.as_mut_ptr();
+            let mut out_len = 0usize;
             if w <= 6 {
                 let raw12 = if w <= EXT33_MAX_WIDTH && (PREBUILT || pt.is_prebuilt()) {
                     pt.bucket_mask_flat_w::<W>(row_b1, row_b2, row_a2)
@@ -3290,7 +3625,9 @@ fn look_ahead_fast_pair_w<
                 };
                 let mut m12 = raw12 & any_r12[0];
                 while m12 != 0 {
-                    lvl.list12_filt_u8.push(m12.trailing_zeros() as u8);
+                    // SAFETY: `out_len < 1 << w <= capacity`.
+                    unsafe { *filt_ptr.add(out_len) = m12.trailing_zeros() as u8 };
+                    out_len += 1;
                     m12 &= m12 - 1;
                 }
             } else {
@@ -3299,19 +3636,25 @@ fn look_ahead_fast_pair_w<
                 for &r12 in raw_l12 {
                     let r = usize::from(r12);
                     if ((any_r12[r >> 6] >> (r & 63)) & 1) != 0 {
-                        lvl.list12_filt_u8.push(r12);
+                        // SAFETY: `out_len <= raw_l12.len() == l12_pair.1 <= need_cap`.
+                        unsafe { *filt_ptr.add(out_len) = r12 };
+                        out_len += 1;
                     }
                 }
             }
+            // SAFETY: `out_len <= need_cap <= capacity` and all written slots are initialized.
+            unsafe { lvl.list12_filt_u8.set_len(out_len) };
             lvl.list12_use_filt = true;
-            eff_l12_len = lvl.list12_filt_u8.len();
+            eff_l12_len = out_len;
         }
         if lvl.tables22_pair.len() < eff_l12_len {
             lvl.tables22_pair.resize(eff_l12_len, ptr::null());
         }
-        if w == U8_MAX_WIDTH {
-            if lvl.t22_masks_pair.len() < eff_l12_len {
-                lvl.t22_masks_pair.resize(eff_l12_len, [0u64; 4]);
+        if w <= U8_MAX_WIDTH {
+            let mask_u64s = pair_mask_u64s(w);
+            let need = eff_l12_len * mask_u64s;
+            if lvl.t22_masks_pair.len() < need {
+                lvl.t22_masks_pair.resize(need, 0);
             }
             lvl.t22_ready = [0u64; 4];
         }
@@ -3329,9 +3672,54 @@ fn look_ahead_fast_pair_w<
             }
         }
         if w <= U8_MAX_WIDTH {
-            lvl.tables22_pair[..eff_l12_len].fill(ptr::null());
-            if DEPTH >= 2 {
-                lvl.done_i13[..eff_l12_len].fill(u16::MAX);
+            // For `DEPTH == 3` at `W = 6/7`, fuse the per-level resets and precompute all
+            // `table_mask(row_b2, row12)` entries once so the per-candidate `built1` loop needs
+            // no ready-bit checks or lazy fills. Lists are at most 64/128 entries at these widths.
+            if DEPTH == 3 && (w == 6 || w == 7) && lvl.list12_use_filt {
+                let mask_u64s = pair_mask_u64s(w);
+                let src_ptr = lvl.list12_filt_u8.as_ptr();
+                let t22_ptr = lvl.t22_masks_pair.as_mut_ptr();
+                let tables22_ptr = lvl.tables22_pair.as_mut_ptr();
+                let done_ptr = lvl.done_i13.as_mut_ptr();
+                for i12 in 0..eff_l12_len {
+                    // SAFETY: `i12 < eff_l12_len == lvl.list12_filt_u8.len()` and the pointer
+                    // arrays were resized above.
+                    let row12 = usize::from(unsafe { *src_ptr.add(i12) });
+                    let m = if PREBUILT && (W == 6 || W == 7) {
+                        let m2 = pt.prebuilt_pair_mask_w67::<W>(row_b2, row12);
+                        [m2[0], m2[1], 0, 0]
+                    } else {
+                        pt.table_mask_only_p::<W, PREBUILT>(
+                            row_b2,
+                            row12,
+                            &tables.rule_eval,
+                            &tables.row_order,
+                            build_scratch,
+                            memusage,
+                        )
+                    };
+                    // SAFETY: all destination arrays have at least `eff_l12_len` entries.
+                    unsafe {
+                        *tables22_ptr.add(i12) = ptr::null();
+                        *done_ptr.add(i12) = u16::MAX;
+                        let dst = t22_ptr.add(i12 * mask_u64s);
+                        if mask_u64s == 1 {
+                            *dst = m[0];
+                        } else if mask_u64s == 2 {
+                            *dst = m[0];
+                            *dst.add(1) = m[1];
+                        } else {
+                            for (k, &word) in m.iter().enumerate().take(mask_u64s) {
+                                *dst.add(k) = word;
+                            }
+                        }
+                    }
+                }
+            } else {
+                lvl.tables22_pair[..eff_l12_len].fill(ptr::null());
+                if DEPTH >= 2 {
+                    lvl.done_i13[..eff_l12_len].fill(u16::MAX);
+                }
             }
             lvl.init_i12 = eff_l12_len as u16;
         } else {
@@ -3349,7 +3737,19 @@ fn look_ahead_fast_pair_w<
         }
         lvl.built1 = true;
     }
-
+    if W != 0 && W <= U8_MAX_WIDTH && DEPTH == 3 && !BUDGETED {
+        if lvl.unmerged_i12 == 0 {
+            return 0;
+        }
+        return i32::from(look_ahead_pair_built1_w::<W, PREBUILT>(
+            tables,
+            scratch,
+            memusage,
+            cand_row,
+            mask11,
+            has_more_siblings,
+        ));
+    }
     let row_b2 = usize::from(lvl.row_b2);
     let row_c1 = usize::from(lvl.row_c1);
     let row_c2 = usize::from(lvl.row_c2);
@@ -3475,29 +3875,11 @@ fn look_ahead_fast_pair_w<
             let mut t22_mask = [0u64; 4];
             let mut hit11 = [0u64; 4];
             if w <= U8_MAX_WIDTH {
-                if w == U8_MAX_WIDTH {
-                    debug_assert!(i12 < t22_masks_pair.len() && i12 < 256);
-                    let rword = i12 >> 6;
-                    let rbit = 1u64 << (i12 & 63);
-                    t22_mask = if (t22_ready[rword] & rbit) == 0 {
-                        let m = pt.table_mask_only_p::<W, PREBUILT>(
-                            row_b2,
-                            row12,
-                            &tables.rule_eval,
-                            &tables.row_order,
-                            build_scratch,
-                            memusage,
-                        );
-                        // SAFETY: `i12 < t22_masks_pair.len() == eff_l12_len == l12_len`.
-                        unsafe { *t22_masks_pair.get_unchecked_mut(i12) = m };
-                        t22_ready[rword] |= rbit;
-                        m
-                    } else {
-                        // SAFETY: `i12 < t22_masks_pair.len()` as asserted above.
-                        unsafe { *t22_masks_pair.get_unchecked(i12) }
-                    };
-                } else {
-                    t22_mask = pt.table_mask_only_p::<W, PREBUILT>(
+                debug_assert!(i12 < 256);
+                let rword = i12 >> 6;
+                let rbit = 1u64 << (i12 & 63);
+                t22_mask = if (t22_ready[rword] & rbit) == 0 {
+                    let m = pt.table_mask_only_p::<W, PREBUILT>(
                         row_b2,
                         row12,
                         &tables.rule_eval,
@@ -3505,7 +3887,14 @@ fn look_ahead_fast_pair_w<
                         build_scratch,
                         memusage,
                     );
-                }
+                    // SAFETY: `i12 * mask_u64s + mask_u64s <= t22_masks_pair.len()`.
+                    store_mask_words(t22_masks_pair, i12 * mask_u64s, m, mask_u64s);
+                    t22_ready[rword] |= rbit;
+                    m
+                } else {
+                    // SAFETY: `i12 * mask_u64s + mask_u64s <= t22_masks_pair.len()`.
+                    load_mask_words(t22_masks_pair, i12 * mask_u64s, mask_u64s)
+                };
                 if DEPTH == 1 || DEPTH == 2 {
                     // For `DEPTH == 2`, `list12_filt_u8` already verified `exists row13 in list13`
                     // with `has_row(table23(row_c2, row13), row12)` in `built1`.
@@ -3721,16 +4110,18 @@ fn look_ahead_fast_pair_w<
                 } else if w == 7 {
                     let u0 = u33[0];
                     let u1 = u33[1];
+                    let p_l3 = ((row_b2 & 15) << 7) | ((row12 & 15) << 3);
+                    let p_h4 = ((row_b2 >> 2) << 9) | ((row12 >> 2) << 4);
                     for (k, &h_init) in hit11.iter().enumerate().take(2) {
                         let mut h = h_init;
                         while h != 0 {
                             let bit = h.trailing_zeros() as usize;
                             h &= h - 1;
                             let r11 = (k << 6) | bit;
-                            let (bk0, bk1) = w7_bucket_mask(
+                            let (bk0, bk1) = w7_bucket_mask_bases(
                                 pt,
-                                row_b2,
-                                row12,
+                                p_l3,
+                                p_h4,
                                 r11,
                                 table22,
                                 k,
@@ -3821,15 +4212,17 @@ fn look_ahead_fast_pair_w<
             } else if w == 7 {
                 let mut m0 = 0u64;
                 let mut m1 = 0u64;
+                let p_l3 = ((row_b2 & 15) << 7) | ((row12 & 15) << 3);
+                let p_h4 = ((row_b2 >> 2) << 9) | ((row12 >> 2) << 4);
                 for (k, &h_init) in hit11.iter().enumerate().take(2) {
                     let mut h = h_init;
                     while h != 0 {
                         let r11 = (k << 6) | (h.trailing_zeros() as usize);
                         h &= h - 1;
-                        let (bk0, bk1) = w7_bucket_mask(
+                        let (bk0, bk1) = w7_bucket_mask_bases(
                             pt,
-                            row_b2,
-                            row12,
+                            p_l3,
+                            p_h4,
                             r11,
                             table22,
                             k,
@@ -3917,15 +4310,16 @@ fn look_ahead_fast_pair_w<
             while done < l13_len {
                 let i13 = done;
                 done += 1;
-                let m23 = if use_t23_masks {
-                    // SAFETY: `i13 < l13_len <= t23_masks_pair.len()`.
-                    let m = unsafe { *t23_masks_pair.get_unchecked(i13) };
-                    if ((m[row12 >> 6] >> (row12 & 63)) & 1) == 0 {
+                let m23_word = if use_t23_masks {
+                    // SAFETY: `i13 * mask_u64s + (row12 >> 6) < l13_len * mask_u64s`.
+                    let m =
+                        unsafe { *t23_masks_pair.get_unchecked(i13 * mask_u64s + (row12 >> 6)) };
+                    if ((m >> (row12 & 63)) & 1) == 0 {
                         continue;
                     }
                     m
                 } else {
-                    [0u64; 4]
+                    0u64
                 };
                 let row13 = if row13_known {
                     row_c1
@@ -3985,12 +4379,7 @@ fn look_ahead_fast_pair_w<
                     // SAFETY: `table23` is valid and `row12` bit is set in `t23_masks_pair[i13]`.
                     let list23 = unsafe {
                         if w == U8_MAX_WIDTH {
-                            pt.bucket_entries_u8_nonempty_w8(
-                                table23,
-                                row12,
-                                row12 >> 6,
-                                m23[row12 >> 6],
-                            )
+                            pt.bucket_entries_u8_nonempty_w8(table23, row12, row12 >> 6, m23_word)
                         } else {
                             pt.bucket_entries_u8_w::<W>(table23, row12)
                         }
@@ -4355,6 +4744,21 @@ fn look_ahead_c3_pair_w<
         lvl.row_b1 = row_b1 as u16;
         lvl.row_b2 = row_b2 as u16;
         lvl.row_c2 = row_c2 as u16;
+        if w == 7 {
+            let p_l = ((row_a1 & 15) << 4) | (row_a2 & 15);
+            let p_h = ((row_a1 >> 2) << 5) | (row_a2 >> 2);
+            lvl.bk_l_base = p_l << 3;
+            lvl.bk_h_base = p_h << 4;
+            let m = pt.table_mask_only_p::<7, PREBUILT>(
+                row_a1,
+                row_a2,
+                &tables.rule_eval,
+                &tables.row_order,
+                build_scratch,
+                memusage,
+            );
+            lvl.w7_t11 = [m[0], m[1]];
+        }
         lvl.table11_pair = t11;
         lvl.built0 = true;
     }
@@ -4379,7 +4783,11 @@ fn look_ahead_c3_pair_w<
             (ptr::null(), m0.count_ones() as usize)
         } else if w == 7 {
             let (m0, m1) = if PREBUILT || pt.has_w7_bkmask() {
-                pt.kronecker_bkmask_w7(usize::from(lvl.row_a1), usize::from(lvl.row_a2), cand)
+                let bit = 1u64 << (cand & 63);
+                if (lvl.w7_t11[cand >> 6] & bit) == 0 {
+                    return 0;
+                }
+                pt.kronecker_bkmask_w7_bases(lvl.bk_l_base, lvl.bk_h_base, cand)
             } else {
                 let s = pt.bucket_entries_u8_w::<7>(table11, cand);
                 let mut m0 = 0u64;
@@ -4390,11 +4798,11 @@ fn look_ahead_c3_pair_w<
                     m0 |= bit & !hi;
                     m1 |= bit & hi;
                 }
+                if (m0 | m1) == 0 {
+                    return 0;
+                }
                 (m0, m1)
             };
-            if (m0 | m1) == 0 {
-                return 0;
-            }
             mask11[0] = m0;
             mask11[1] = m1;
             (ptr::null(), (m0.count_ones() + m1.count_ones()) as usize)
@@ -4630,15 +5038,17 @@ fn look_ahead_c3_pair_w<
                     } else if w == 7 {
                         let mut m0 = 0u64;
                         let mut m1 = 0u64;
+                        let p_l3 = ((row_b2 & 15) << 7) | ((row12 & 15) << 3);
+                        let p_h4 = ((row_b2 >> 2) << 9) | ((row12 >> 2) << 4);
                         for (k, &h_init) in hit11.iter().enumerate().take(2) {
                             let mut h = h_init;
                             while h != 0 {
                                 let r11 = (k << 6) | (h.trailing_zeros() as usize);
                                 h &= h - 1;
-                                let (bk0, bk1) = w7_bucket_mask(
+                                let (bk0, bk1) = w7_bucket_mask_bases(
                                     pt,
-                                    row_b2,
-                                    row12,
+                                    p_l3,
+                                    p_h4,
                                     r11,
                                     table22,
                                     k,
@@ -4845,15 +5255,17 @@ fn look_ahead_c3_pair_w<
                 } else if w == 7 {
                     let mut m0 = 0u64;
                     let mut m1 = 0u64;
+                    let p_l3 = ((row_b2 & 15) << 7) | ((row12 & 15) << 3);
+                    let p_h4 = ((row_b2 >> 2) << 9) | ((row12 >> 2) << 4);
                     for (k, &h_init) in hit11.iter().enumerate().take(2) {
                         let mut h = h_init;
                         while h != 0 {
                             let r11 = (k << 6) | (h.trailing_zeros() as usize);
                             h &= h - 1;
-                            let (bk0, bk1) = w7_bucket_mask(
+                            let (bk0, bk1) = w7_bucket_mask_bases(
                                 pt,
-                                row_b2,
-                                row12,
+                                p_l3,
+                                p_h4,
                                 r11,
                                 table22,
                                 k,
@@ -5103,7 +5515,7 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
     row_phase: usize,
 ) -> i32 {
     let w = eff_w::<W>(tables.width);
-    let fac: &FactoredTables = tables.factored.as_ref().expect("factored tables");
+    let fac: &FactoredTables = tables.factored_ref();
     let lb = if W != 0 {
         fac_low_half_bits(W)
     } else {
@@ -5182,6 +5594,8 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
     let mut ov11_mask = 0u8;
     let mut r11_l_bits = [0u64; 4];
     let mut r11_h_bits = [0u64; 4];
+    let mut r11_l_rep = [0u64; 4];
+    let mut r11_h_rep = [0u64; 4];
     let len11 = if use_factored_11 {
         let p11l = (table11 & 0xFFFF) as usize;
         let p11h = (table11 >> 16) as usize;
@@ -5195,11 +5609,28 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                 return 0;
             }
             let mut m = ov11_mask;
-            while m != 0 {
-                let ov11 = m.trailing_zeros() as usize;
-                m &= m - 1;
-                *r11_l_bits.get_unchecked_mut(ov11) = fac.low_r22_bits_w::<W>(p11l, cand_l, ov11);
-                *r11_h_bits.get_unchecked_mut(ov11) = fac.high_r22_bits_w::<W>(p11h, cand_h, ov11);
+            if use_packed_u33 {
+                while m != 0 {
+                    let ov11 = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let lb_bits = fac.low_r22_bits_w::<W>(p11l, cand_l, ov11);
+                    let hb_bits = fac.high_r22_bits_w::<W>(p11h, cand_h, ov11);
+                    *r11_l_bits.get_unchecked_mut(ov11) = lb_bits;
+                    *r11_h_bits.get_unchecked_mut(ov11) = hb_bits;
+                    *r11_l_rep.get_unchecked_mut(ov11) =
+                        lb_bits.wrapping_mul(0x0001_0001_0001_0001u64);
+                    *r11_h_rep.get_unchecked_mut(ov11) =
+                        hb_bits.wrapping_mul(0x0001_0001_0001_0001u64);
+                }
+            } else {
+                while m != 0 {
+                    let ov11 = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    *r11_l_bits.get_unchecked_mut(ov11) =
+                        fac.low_r22_bits_w::<W>(p11l, cand_l, ov11);
+                    *r11_h_bits.get_unchecked_mut(ov11) =
+                        fac.high_r22_bits_w::<W>(p11h, cand_h, ov11);
+                }
             }
         }
         0usize
@@ -5217,29 +5648,109 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
     };
 
     if !scratch.la_levels[cand_row].built1 {
-        if scratch.la_decode22.len() < scratch.decode_cap {
-            scratch.la_decode22.resize(scratch.decode_cap, 0);
-        }
-        if scratch.la_decode23.len() < scratch.decode_cap {
-            scratch.la_decode23.resize(scratch.decode_cap, 0);
-        }
-        let lvl = &mut scratch.la_levels[cand_row];
-        let tb = fac.table_ref_w::<W>(usize::from(lvl.row_b1), usize::from(lvl.row_b2));
-        let l12 = fac.rows_w::<W>(tb, usize::from(lvl.row_a2), &mut scratch.la_decode22);
-        lvl.list12.clear();
-        lvl.list12.extend_from_slice(l12);
-        lvl.list13.clear();
-        if DEPTH >= 2 && !lvl.list12.is_empty() {
-            if lvl.row13_known {
-                lvl.list13.push(lvl.row_c1);
-            } else {
-                let tc = fac.table_ref_w::<W>(usize::from(lvl.row_c1), usize::from(lvl.row_c2));
-                let l13 = fac.rows_w::<W>(tc, usize::from(lvl.row_b2), &mut scratch.la_decode23);
-                lvl.list13.extend_from_slice(l13);
+        if use_factored_11 && DEPTH == 3 {
+            let decode_cap = scratch.decode_cap;
+            let lvl = &mut scratch.la_levels[cand_row];
+            let tb = fac.table_ref_w::<W>(usize::from(lvl.row_b1), usize::from(lvl.row_b2));
+            fac.decode_rows_into_w::<W>(tb, usize::from(lvl.row_a2), &mut lvl.list12, decode_cap);
+            lvl.list13.clear();
+            if !lvl.list12.is_empty() {
+                if lvl.row13_known {
+                    lvl.list13.push(lvl.row_c1);
+                } else {
+                    let tc = fac.table_ref_w::<W>(usize::from(lvl.row_c1), usize::from(lvl.row_c2));
+                    fac.decode_rows_into_w::<W>(
+                        tc,
+                        usize::from(lvl.row_b2),
+                        &mut lvl.list13,
+                        decode_cap,
+                    );
+                }
+            }
+            if use_packed_u33 {
+                let b2 = usize::from(lvl.row_b2);
+                let b2_l = (b2 & lm) << lb;
+                let b2_h = (b2 >> hs) << hb;
+                let n = lvl.list12.len();
+                lvl.list12_p22_pk.resize(n, [0u64; 2]);
+                lvl.list12_p22_base.resize(n, 0);
+                for i in 0..n {
+                    // SAFETY: `i < n == lvl.list12.len()` and `p22l`/`p22h` are bounded by the
+                    // half-table pair indices allocated for width `W`.
+                    unsafe {
+                        let row12 = usize::from(*lvl.list12.get_unchecked(i));
+                        let p22l = b2_l | (row12 & lm);
+                        let p22h = b2_h | (row12 >> hs);
+                        *lvl.list12_p22_pk.get_unchecked_mut(i) = [
+                            *fac.low_half_ov_masks16.as_ptr().add(p22l),
+                            *fac.high_half_ov_masks16.as_ptr().add(p22h),
+                        ];
+                        *lvl.list12_p22_base.get_unchecked_mut(i) =
+                            (p22l as u32) | ((p22h as u32) << 16);
+                    }
+                }
+            }
+        } else {
+            if scratch.la_decode22.len() < scratch.decode_cap {
+                scratch.la_decode22.resize(scratch.decode_cap, 0);
+            }
+            if scratch.la_decode23.len() < scratch.decode_cap {
+                scratch.la_decode23.resize(scratch.decode_cap, 0);
+            }
+            let lvl = &mut scratch.la_levels[cand_row];
+            let tb = fac.table_ref_w::<W>(usize::from(lvl.row_b1), usize::from(lvl.row_b2));
+            let l12 = fac.rows_w::<W>(tb, usize::from(lvl.row_a2), &mut scratch.la_decode22);
+            lvl.list12.clear();
+            lvl.list12.extend_from_slice(l12);
+            lvl.list13.clear();
+            if DEPTH >= 2 && !lvl.list12.is_empty() {
+                if lvl.row13_known {
+                    lvl.list13.push(lvl.row_c1);
+                } else {
+                    let tc = fac.table_ref_w::<W>(usize::from(lvl.row_c1), usize::from(lvl.row_c2));
+                    let l13 =
+                        fac.rows_w::<W>(tc, usize::from(lvl.row_b2), &mut scratch.la_decode23);
+                    lvl.list13.extend_from_slice(l13);
+                }
             }
         }
+        let lvl = &mut scratch.la_levels[cand_row];
         if DEPTH >= 2 && lvl.done_i13.len() < lvl.list12.len() {
             lvl.done_i13.resize(lvl.list12.len(), 0);
+        }
+        if use_factored_11 && DEPTH == 3 && !use_packed_u33 && lr <= 5 {
+            let n12 = lvl.list12.len();
+            let b2 = usize::from(lvl.row_b2);
+            let b2_l_shift = (b2 & lm) << lb;
+            let b2_h_shift = (b2 >> hs) << hb;
+            let low_ov_ptr = fac.low_half_ov_masks.as_ptr();
+            let high_ov_ptr = fac.high_half_ov_masks.as_ptr();
+            lvl.p22_info.clear();
+            lvl.p22_info.reserve(n12);
+            for i in 0..n12 {
+                let row12 = usize::from(lvl.list12[i]);
+                let p22l = b2_l_shift | (row12 & lm);
+                let p22h = b2_h_shift | (row12 >> hs);
+                // SAFETY: `p22l`/`p22h` are bounded by the half-table pair counts for `W`.
+                let l_ov = unsafe { *low_ov_ptr.add(p22l) };
+                // SAFETY: `p22h` is bounded by the half-table pair count for `W`.
+                let h_ov = unsafe { *high_ov_ptr.add(p22h) };
+                let any_l = (l_ov[0] | l_ov[1] | l_ov[2] | l_ov[3]) as u32;
+                let any_h = h_ov[0] | h_ov[1] | h_ov[2] | h_ov[3];
+                lvl.p22_info.push(P22Info {
+                    any_h,
+                    any_l,
+                    l_ov: [
+                        l_ov[0] as u32,
+                        l_ov[1] as u32,
+                        l_ov[2] as u32,
+                        l_ov[3] as u32,
+                    ],
+                    h_ov,
+                    p22l: p22l as u16,
+                    p22h: p22h as u16,
+                });
+            }
         }
         if use_factored_11 && DEPTH == 3 {
             let hr_len = 1usize << hr;
@@ -5250,9 +5761,16 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
             } else {
                 hr_len
             };
-            let need = lvl.list12.len() * u33_words;
-            if lvl.u33_bits.len() < need {
-                lvl.u33_bits.resize(need, 0);
+            let use_rects = !use_packed_u33 && lr <= 5;
+            if !use_rects {
+                let need = lvl.list12.len() * u33_words;
+                if lvl.u33_bits.len() < need {
+                    lvl.u33_bits.resize(need, 0);
+                }
+            } else {
+                lvl.u33_rects.clear();
+                lvl.u33_rect_head.clear();
+                lvl.u33_rect_head.resize(lvl.list12.len(), u32::MAX);
             }
             if use_packed_u33 {
                 lvl.done_i13[..lvl.list12.len()].fill(0);
@@ -5270,28 +5788,18 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
         lvl.built1 = true;
     }
 
-    let use_w8_u33_cache = use_factored_11 && DEPTH == 3 && w == 8;
-    let mut fac_w8_cache = if use_w8_u33_cache {
-        Some(
-            scratch
-                .fac_w8_u33_cache
-                .get_or_insert_with(|| Box::new(FacW8U33Cache::new()))
-                .as_mut(),
-        )
-    } else {
-        None
-    };
     let lvl = &mut scratch.la_levels[cand_row];
     let list11 = &scratch.la_decode11[..len11];
     let list12 = lvl.list12.as_mut_slice();
     let list13 = lvl.list13.as_slice();
+    let list12_p22_pk = lvl.list12_p22_pk.as_slice();
+    let list12_p22_base = lvl.list12_p22_base.as_slice();
+    let p22_info = lvl.p22_info.as_slice();
     if list12.is_empty() || (DEPTH >= 2 && list13.is_empty()) {
         return 0;
     }
     let row_b2 = usize::from(lvl.row_b2);
-    let row_c1 = usize::from(lvl.row_c1);
     let row_c2 = usize::from(lvl.row_c2);
-    let row13_known = lvl.row13_known;
     let b2_l_shift = (row_b2 & lm) << lb;
     let b2_h_shift = (row_b2 >> hs) << hb;
     let c2_l_shift = (row_c2 & lm) << lb;
@@ -5299,7 +5807,7 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
     debug_assert!(w <= 14);
 
     // Packed `[u64; 4]` 16x16 `U33[i12]` + L1d-resident `ov_masks16` + branchless
-    // `EXPAND_U16_MASK` outer-product/intersection path (`6 <= w <= 8`, `DEPTH == 3`).
+    // `EXPAND8_U16_MASK` outer-product/intersection path (`6 <= w <= 8`, `DEPTH == 3`).
     if use_packed_u33 {
         let low_offs = fac.low_half_offsets.as_ptr();
         let high_offs = fac.high_half_offsets.as_ptr();
@@ -5309,42 +5817,17 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
         let high_masks = fac.high_half_masks.as_ptr();
         let low_ov16 = fac.low_half_ov_masks16.as_ptr();
         let high_ov16 = fac.high_half_ov_masks16.as_ptr();
+        let low_r22 = fac.low_half_r22_bits16.as_ptr();
+        let high_r22 = fac.high_half_r22_bits16.as_ptr();
+        let low_r22_shift = lr + 2;
+        let high_r22_shift = hr + 2;
         let u33_base_ptr = lvl.u33_bits.as_mut_ptr();
         let done_i13 = lvl.done_i13.as_mut_slice();
         let last_hit_slot = &mut lvl.last_hit_i12;
 
-        let any_rl = r11_l_bits[0] | r11_l_bits[1] | r11_l_bits[2] | r11_l_bits[3];
-        let any_rh = r11_h_bits[0] | r11_h_bits[1] | r11_h_bits[2] | r11_h_bits[3];
-        let any_rl_rep = any_rl.wrapping_mul(0x0001_0001_0001_0001u64);
-        let any_rh_rep = any_rh.wrapping_mul(0x0001_0001_0001_0001u64);
-        let r11_l_rep = [
-            r11_l_bits[0].wrapping_mul(0x0001_0001_0001_0001u64),
-            r11_l_bits[1].wrapping_mul(0x0001_0001_0001_0001u64),
-            r11_l_bits[2].wrapping_mul(0x0001_0001_0001_0001u64),
-            r11_l_bits[3].wrapping_mul(0x0001_0001_0001_0001u64),
-        ];
-        let r11_h_rep = [
-            r11_h_bits[0].wrapping_mul(0x0001_0001_0001_0001u64),
-            r11_h_bits[1].wrapping_mul(0x0001_0001_0001_0001u64),
-            r11_h_bits[2].wrapping_mul(0x0001_0001_0001_0001u64),
-            r11_h_bits[3].wrapping_mul(0x0001_0001_0001_0001u64),
-        ];
-        let u33_key_base: u64 = if use_w8_u33_cache {
-            if row13_known {
-                (1u64 << 63) | ((row_c2 as u64) << 16) | ((row_c1 as u64) << 8)
-            } else {
-                ((row_c1 as u64) << 24) | ((row_c2 as u64) << 16) | ((row_b2 as u64) << 8)
-            }
-        } else {
-            0
-        };
-        let ext_key_c2: u64 = if use_w8_u33_cache {
-            (1u64 << 63) | ((row_c2 as u64) << 16)
-        } else {
-            0
-        };
-
-        // SAFETY: All half-table, `ov_masks16`, `EXPAND_U16_MASK`, and level-cache indices are
+        let any_rl_rep = r11_l_rep[0] | r11_l_rep[1] | r11_l_rep[2] | r11_l_rep[3];
+        let any_rh_rep = r11_h_rep[0] | r11_h_rep[1] | r11_h_rep[2] | r11_h_rep[3];
+        // SAFETY: All half-table, `ov_masks16`, `EXPAND8_U16_MASK`, and level-cache indices are
         // bounded by `FactoredTables` allocations for `lr <= 4 && hr <= 4` and `list12`/`list13`.
         unsafe {
             let mut r22_pairs = [(0u64, 0u64); 16];
@@ -5356,53 +5839,24 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
             while rem != 0 {
                 let raw12 = *list12.get_unchecked(i12);
                 if (raw12 & 0x8000) == 0 {
-                    let row12 = usize::from(raw12);
-                    let p22l = b2_l_shift | (row12 & lm);
-                    let p22l_pk = *low_ov16.add(p22l);
+                    let pk = *list12_p22_pk.get_unchecked(i12);
+                    let p22l_pk = pk[0];
                     if (any_rl_rep & p22l_pk) != 0 {
-                        let p22h = b2_h_shift | (row12 >> hs);
-                        let p22h_pk = *high_ov16.add(p22h);
+                        let p22h_pk = pk[1];
                         if (any_rh_rep & p22h_pk) != 0 {
-                            let mut done = usize::from(*done_i13.get_unchecked(i12));
+                            let base = *list12_p22_base.get_unchecked(i12);
+                            let p22l = (base & 0xFFFF) as usize;
+                            let p22h = (base >> 16) as usize;
+                            let row12 = usize::from(raw12);
+                            let done = usize::from(*done_i13.get_unchecked(i12));
                             let u33_u64 = u33_base_ptr.add(i12 * 4);
-                            let u33_key = u33_key_base | (row12 as u64);
-                            let mut cached_hit = false;
                             let (mut u0, mut u1, mut u2, mut u3) = (0u64, 0u64, 0u64, 0u64);
 
-                            if use_w8_u33_cache
-                                && done == 0
-                                && let Some(packed) =
-                                    fac_w8_cache.as_deref().unwrap_unchecked().get(u33_key)
-                            {
-                                u0 = packed[0];
-                                u1 = packed[1];
-                                u2 = packed[2];
-                                u3 = packed[3];
-                                if ((u0 | u1) | (u2 | u3)) == 0 {
-                                    *list12.get_unchecked_mut(i12) = raw12 | 0x8000;
-                                    rem -= 1;
-                                    i12 += 1;
-                                    if i12 == l12_len {
-                                        i12 = 0;
-                                    }
-                                    continue;
-                                }
-                                *u33_u64 = u0;
-                                *u33_u64.add(1) = u1;
-                                *u33_u64.add(2) = u2;
-                                *u33_u64.add(3) = u3;
-                                done = l13_len;
-                                *done_i13.get_unchecked_mut(i12) = done as u16;
-                                cached_hit = true;
-                            }
-
                             if done == l13_len {
-                                if !cached_hit {
-                                    u0 = *u33_u64;
-                                    u1 = *u33_u64.add(1);
-                                    u2 = *u33_u64.add(2);
-                                    u3 = *u33_u64.add(3);
-                                }
+                                u0 = *u33_u64;
+                                u1 = *u33_u64.add(1);
+                                u2 = *u33_u64.add(2);
+                                u3 = *u33_u64.add(3);
                                 let u_any = (u0 | u1) | (u2 | u3);
                                 if u_any == 0 {
                                     *list12.get_unchecked_mut(i12) = raw12 | 0x8000;
@@ -5419,52 +5873,63 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                         if hit_h4 == 0 {
                                             continue;
                                         }
-                                        for v in 0..4usize {
-                                            let shift = v * 16;
-                                            let mut hit_l = (hit_l4 >> shift) & 0xFFFF;
-                                            if hit_l == 0 {
-                                                continue;
-                                            }
-                                            let mut hit_h = (hit_h4 >> shift) & 0xFFFF;
-                                            if hit_h == 0 {
-                                                continue;
-                                            }
-                                            let mut b_l = 0u64;
-                                            while hit_l != 0 {
-                                                let r11l = hit_l.trailing_zeros() as usize;
-                                                hit_l &= hit_l - 1;
-                                                b_l |= fac.low_r22_bits_w::<W>(p22l, r11l, v);
-                                            }
-                                            let bl_rep = b_l.wrapping_mul(0x0001_0001_0001_0001u64);
-                                            if (u_any & bl_rep) == 0 {
-                                                continue;
-                                            }
-                                            let mut b_h = 0u64;
-                                            while hit_h != 0 {
-                                                let r11h = hit_h.trailing_zeros() as usize;
-                                                hit_h &= hit_h - 1;
-                                                b_h |= fac.high_r22_bits_w::<W>(p22h, r11h, v);
-                                            }
-                                            let acc = (u0
-                                                & *EXPAND_U16_MASK
-                                                    .get_unchecked((b_h & 0xF) as usize))
-                                                | (u1
-                                                    & *EXPAND_U16_MASK.get_unchecked(
-                                                        ((b_h >> 4) & 0xF) as usize,
-                                                    ))
-                                                | (u2
-                                                    & *EXPAND_U16_MASK.get_unchecked(
-                                                        ((b_h >> 8) & 0xF) as usize,
-                                                    ))
-                                                | (u3
-                                                    & *EXPAND_U16_MASK.get_unchecked(
-                                                        ((b_h >> 12) & 0xF) as usize,
-                                                    ));
-                                            if (acc & bl_rep) != 0 {
-                                                *last_hit_slot = i12 as u16;
-                                                return 1;
-                                            }
+                                        macro_rules! full_lane {
+                                            ($v:expr, $shift:expr) => {{
+                                                let mut hit_l = (hit_l4 >> $shift) & 0xFFFF;
+                                                if hit_l != 0 {
+                                                    let mut hit_h = (hit_h4 >> $shift) & 0xFFFF;
+                                                    if hit_h != 0 {
+                                                        let low_base =
+                                                            (p22l << low_r22_shift) | $v;
+                                                        let mut b_l = 0u64;
+                                                        while hit_l != 0 {
+                                                            let r11l =
+                                                                hit_l.trailing_zeros() as usize;
+                                                            hit_l &= hit_l - 1;
+                                                            // SAFETY: `low_base | (r11l << 2)` is within `low_half_r22_bits16`.
+                                                            b_l |= u64::from(
+                                                                *low_r22
+                                                                    .add(low_base | (r11l << 2)),
+                                                            );
+                                                        }
+                                                        let bl_rep = b_l
+                                                            .wrapping_mul(0x0001_0001_0001_0001u64);
+                                                        if (u_any & bl_rep) != 0 {
+                                                            let high_base = (p22h
+                                                                << high_r22_shift)
+                                                                | $v;
+                                                            let mut b_h = 0u64;
+                                                            while hit_h != 0 {
+                                                                let r11h =
+                                                                    hit_h.trailing_zeros() as usize;
+                                                                hit_h &= hit_h - 1;
+                                                                // SAFETY: `high_base | (r11h << 2)` is within `high_half_r22_bits16`.
+                                                                b_h |= u64::from(
+                                                                    *high_r22.add(
+                                                                        high_base | (r11h << 2),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            if intersects_outer_u16(
+                                                                u0,
+                                                                u1,
+                                                                u2,
+                                                                u3,
+                                                                bl_rep,
+                                                                b_h as u16,
+                                                            ) {
+                                                                *last_hit_slot = i12 as u16;
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }};
                                         }
+                                        full_lane!(0usize, 0);
+                                        full_lane!(1usize, 16);
+                                        full_lane!(2usize, 32);
+                                        full_lane!(3usize, 48);
                                     }
                                 }
                             } else {
@@ -5488,53 +5953,62 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                     if hit_h4 == 0 {
                                         continue;
                                     }
-                                    for v in 0..4usize {
-                                        let shift = v * 16;
-                                        let mut hit_l = (hit_l4 >> shift) & 0xFFFF;
-                                        if hit_l == 0 {
-                                            continue;
-                                        }
-                                        let mut hit_h = (hit_h4 >> shift) & 0xFFFF;
-                                        if hit_h == 0 {
-                                            continue;
-                                        }
-                                        let mut b_l = 0u64;
-                                        while hit_l != 0 {
-                                            let r11l = hit_l.trailing_zeros() as usize;
-                                            hit_l &= hit_l - 1;
-                                            b_l |= fac.low_r22_bits_w::<W>(p22l, r11l, v);
-                                        }
-                                        let mut b_h = 0u64;
-                                        while hit_h != 0 {
-                                            let r11h = hit_h.trailing_zeros() as usize;
-                                            hit_h &= hit_h - 1;
-                                            b_h |= fac.high_r22_bits_w::<W>(p22h, r11h, v);
-                                        }
-                                        let bl_rep = b_l.wrapping_mul(0x0001_0001_0001_0001u64);
-                                        if (u_any & bl_rep) != 0 {
-                                            let acc = (u0
-                                                & *EXPAND_U16_MASK
-                                                    .get_unchecked((b_h & 0xF) as usize))
-                                                | (u1
-                                                    & *EXPAND_U16_MASK.get_unchecked(
-                                                        ((b_h >> 4) & 0xF) as usize,
-                                                    ))
-                                                | (u2
-                                                    & *EXPAND_U16_MASK.get_unchecked(
-                                                        ((b_h >> 8) & 0xF) as usize,
-                                                    ))
-                                                | (u3
-                                                    & *EXPAND_U16_MASK.get_unchecked(
-                                                        ((b_h >> 12) & 0xF) as usize,
-                                                    ));
-                                            if (acc & bl_rep) != 0 {
-                                                *last_hit_slot = i12 as u16;
-                                                return 1;
+                                    macro_rules! partial_lane {
+                                        ($v:expr, $shift:expr) => {{
+                                            let mut hit_l = (hit_l4 >> $shift) & 0xFFFF;
+                                            if hit_l != 0 {
+                                                let mut hit_h = (hit_h4 >> $shift) & 0xFFFF;
+                                                if hit_h != 0 {
+                                                    let low_base = (p22l << low_r22_shift) | $v;
+                                                    let mut b_l = 0u64;
+                                                    while hit_l != 0 {
+                                                        let r11l =
+                                                            hit_l.trailing_zeros() as usize;
+                                                        hit_l &= hit_l - 1;
+                                                        // SAFETY: `low_base | (r11l << 2)` is within `low_half_r22_bits16`.
+                                                        b_l |= u64::from(
+                                                            *low_r22.add(low_base | (r11l << 2)),
+                                                        );
+                                                    }
+                                                    let high_base =
+                                                        (p22h << high_r22_shift) | $v;
+                                                    let mut b_h = 0u64;
+                                                    while hit_h != 0 {
+                                                        let r11h =
+                                                            hit_h.trailing_zeros() as usize;
+                                                        hit_h &= hit_h - 1;
+                                                        // SAFETY: `high_base | (r11h << 2)` is within `high_half_r22_bits16`.
+                                                        b_h |= u64::from(
+                                                            *high_r22
+                                                                .add(high_base | (r11h << 2)),
+                                                        );
+                                                    }
+                                                    let bl_rep = b_l
+                                                        .wrapping_mul(0x0001_0001_0001_0001u64);
+                                                    if (u_any & bl_rep) != 0
+                                                        && intersects_outer_u16(
+                                                            u0,
+                                                            u1,
+                                                            u2,
+                                                            u3,
+                                                            bl_rep,
+                                                            b_h as u16,
+                                                        )
+                                                    {
+                                                        *last_hit_slot = i12 as u16;
+                                                        return 1;
+                                                    }
+                                                    *r22_pairs.get_unchecked_mut(n_pairs) =
+                                                        (bl_rep, b_h);
+                                                    n_pairs += 1;
+                                                }
                                             }
-                                        }
-                                        *r22_pairs.get_unchecked_mut(n_pairs) = (bl_rep, b_h);
-                                        n_pairs += 1;
+                                        }};
                                     }
+                                    partial_lane!(0usize, 0);
+                                    partial_lane!(1usize, 16);
+                                    partial_lane!(2usize, 32);
+                                    partial_lane!(3usize, 48);
                                 }
                                 if n_pairs != 0 {
                                     let pairs_slice = r22_pairs.get_unchecked(..n_pairs);
@@ -5549,89 +6023,52 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                         if m23 == 0 {
                                             continue;
                                         }
-                                        let ext_key =
-                                            ext_key_c2 | ((row13 as u64) << 8) | (row12 as u64);
-                                        let (ext0, ext1, ext2, ext3) = if use_w8_u33_cache
-                                            && !row13_known
-                                            && let Some(p) = fac_w8_cache
-                                                .as_deref()
-                                                .unwrap_unchecked()
-                                                .get(ext_key)
-                                        {
-                                            (p[0], p[1], p[2], p[3])
-                                        } else {
-                                            let o23l = low_offs.add(p23l * low_opp + (r12l << 2));
-                                            let o23h = high_offs.add(p23h * high_opp + (r12h << 2));
-                                            let e23l = low_rows.add(p23l << lb);
-                                            let e23h = high_rows.add(p23h << hb);
-                                            let l13_shift = (row13 & lm) << lb;
-                                            let h13_shift = (row13 >> hs) << hb;
-                                            let mut e0 = 0u64;
-                                            let mut e1 = 0u64;
-                                            let mut e2 = 0u64;
-                                            let mut e3 = 0u64;
-                                            while m23 != 0 {
-                                                let u = m23.trailing_zeros() as usize;
-                                                m23 &= m23 - 1;
-                                                let s23l_u8 = *o23l.add(u);
-                                                let t23l_u8 = *o23l.add(u + 1);
-                                                let s23l = usize::from(s23l_u8);
-                                                let len_l = fac_wrap_len(s23l_u8, t23l_u8);
-                                                let mut ml_pk = *low_ov16
-                                                    .add(l13_shift | usize::from(*e23l.add(s23l)));
-                                                for i23 in (s23l + 1)..(s23l + len_l) {
-                                                    ml_pk |= *low_ov16.add(
-                                                        l13_shift | usize::from(*e23l.add(i23)),
-                                                    );
-                                                }
-                                                let s23h_u8 = *o23h.add(u);
-                                                let t23h_u8 = *o23h.add(u + 1);
-                                                let s23h = usize::from(s23h_u8);
-                                                let len_h = fac_wrap_len(s23h_u8, t23h_u8);
-                                                let mut mh_pk = *high_ov16
-                                                    .add(h13_shift | usize::from(*e23h.add(s23h)));
-                                                for i23 in (s23h + 1)..(s23h + len_h) {
-                                                    mh_pk |= *high_ov16.add(
-                                                        h13_shift | usize::from(*e23h.add(i23)),
-                                                    );
-                                                }
-                                                for ov33 in 0..4usize {
-                                                    let sh = ov33 * 16;
-                                                    let ml_w = (ml_pk >> sh) & 0xFFFF;
-                                                    let mh_w = (mh_pk >> sh) & 0xFFFF;
-                                                    if ml_w != 0 && mh_w != 0 {
-                                                        let rep = ml_w
-                                                            .wrapping_mul(0x0001_0001_0001_0001u64);
-                                                        e0 |= rep
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                (mh_w & 0xF) as usize,
-                                                            );
-                                                        e1 |= rep
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                ((mh_w >> 4) & 0xF) as usize,
-                                                            );
-                                                        e2 |= rep
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                ((mh_w >> 8) & 0xF) as usize,
-                                                            );
-                                                        e3 |= rep
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                ((mh_w >> 12) & 0xF) as usize,
-                                                            );
-                                                    }
-                                                }
-                                                if BUDGETED {
-                                                    work += (len_l + len_h) as i64;
-                                                }
+                                        let o23l = low_offs.add(p23l * low_opp + (r12l << 2));
+                                        let o23h = high_offs.add(p23h * high_opp + (r12h << 2));
+                                        let e23l = low_rows.add(p23l << lb);
+                                        let e23h = high_rows.add(p23h << hb);
+                                        let l13_shift = (row13 & lm) << lb;
+                                        let h13_shift = (row13 >> hs) << hb;
+                                        let mut e0 = 0u64;
+                                        let mut e1 = 0u64;
+                                        let mut e2 = 0u64;
+                                        let mut e3 = 0u64;
+                                        while m23 != 0 {
+                                            let u = m23.trailing_zeros() as usize;
+                                            m23 &= m23 - 1;
+                                            let s23l_u8 = *o23l.add(u);
+                                            let t23l_u8 = *o23l.add(u + 1);
+                                            let s23l = usize::from(s23l_u8);
+                                            let len_l = fac_wrap_len(s23l_u8, t23l_u8);
+                                            let mut ml_pk = *low_ov16
+                                                .add(l13_shift | usize::from(*e23l.add(s23l)));
+                                            for i23 in (s23l + 1)..(s23l + len_l) {
+                                                ml_pk |= *low_ov16
+                                                    .add(l13_shift | usize::from(*e23l.add(i23)));
                                             }
-                                            if use_w8_u33_cache {
-                                                fac_w8_cache
-                                                    .as_deref_mut()
-                                                    .unwrap_unchecked()
-                                                    .put(ext_key, [e0, e1, e2, e3]);
+                                            let s23h_u8 = *o23h.add(u);
+                                            let t23h_u8 = *o23h.add(u + 1);
+                                            let s23h = usize::from(s23h_u8);
+                                            let len_h = fac_wrap_len(s23h_u8, t23h_u8);
+                                            let mut mh_pk = *high_ov16
+                                                .add(h13_shift | usize::from(*e23h.add(s23h)));
+                                            for i23 in (s23h + 1)..(s23h + len_h) {
+                                                mh_pk |= *high_ov16
+                                                    .add(h13_shift | usize::from(*e23h.add(i23)));
                                             }
-                                            (e0, e1, e2, e3)
-                                        };
+                                            let o = expand_outer_u16(ml_pk, mh_pk);
+                                            e0 |= o[0];
+                                            e1 |= o[1];
+                                            e2 |= o[2];
+                                            e3 |= o[3];
+                                            if BUDGETED {
+                                                work += (len_l + len_h) as i64;
+                                            }
+                                        }
+                                        let ext0 = e0;
+                                        let ext1 = e1;
+                                        let ext2 = e2;
+                                        let ext3 = e3;
 
                                         let ext_any = (ext0 | ext1) | (ext2 | ext3);
                                         if ext_any != 0 {
@@ -5640,41 +6077,19 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                             u2 |= ext2;
                                             u3 |= ext3;
                                             for &(bl_rep, bh) in pairs_slice {
-                                                if (ext_any & bl_rep) != 0 {
-                                                    let acc = (ext0
-                                                        & *EXPAND_U16_MASK
-                                                            .get_unchecked((bh & 0xF) as usize))
-                                                        | (ext1
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                ((bh >> 4) & 0xF) as usize,
-                                                            ))
-                                                        | (ext2
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                ((bh >> 8) & 0xF) as usize,
-                                                            ))
-                                                        | (ext3
-                                                            & *EXPAND_U16_MASK.get_unchecked(
-                                                                ((bh >> 12) & 0xF) as usize,
-                                                            ));
-                                                    if (acc & bl_rep) != 0 {
-                                                        *u33_u64 = u0;
-                                                        *u33_u64.add(1) = u1;
-                                                        *u33_u64.add(2) = u2;
-                                                        *u33_u64.add(3) = u3;
-                                                        *done_i13.get_unchecked_mut(i12) =
-                                                            (i13 + 1) as u16;
-                                                        if use_w8_u33_cache
-                                                            && !row13_known
-                                                            && i13 + 1 == l13_len
-                                                        {
-                                                            fac_w8_cache
-                                                                .as_deref_mut()
-                                                                .unwrap_unchecked()
-                                                                .put(u33_key, [u0, u1, u2, u3]);
-                                                        }
-                                                        *last_hit_slot = i12 as u16;
-                                                        return 1;
-                                                    }
+                                                if (ext_any & bl_rep) != 0
+                                                    && intersects_outer_u16(
+                                                        ext0, ext1, ext2, ext3, bl_rep, bh as u16,
+                                                    )
+                                                {
+                                                    *u33_u64 = u0;
+                                                    *u33_u64.add(1) = u1;
+                                                    *u33_u64.add(2) = u2;
+                                                    *u33_u64.add(3) = u3;
+                                                    *done_i13.get_unchecked_mut(i12) =
+                                                        (i13 + 1) as u16;
+                                                    *last_hit_slot = i12 as u16;
+                                                    return 1;
                                                 }
                                             }
                                         }
@@ -5692,12 +6107,6 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                     *u33_u64.add(2) = u2;
                                     *u33_u64.add(3) = u3;
                                     *done_i13.get_unchecked_mut(i12) = l13_len as u16;
-                                    if use_w8_u33_cache {
-                                        fac_w8_cache
-                                            .as_deref_mut()
-                                            .unwrap_unchecked()
-                                            .put(u33_key, [u0, u1, u2, u3]);
-                                    }
                                     if ((u0 | u1) | (u2 | u3)) == 0 {
                                         *list12.get_unchecked_mut(i12) = raw12 | 0x8000;
                                     }
@@ -5731,6 +6140,8 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
         let low_ov = fac.low_half_ov_masks.as_ptr();
         let high_ov = fac.high_half_ov_masks.as_ptr();
         let u33_base_ptr = lvl.u33_bits.as_mut_ptr();
+        let u33_rects = &mut lvl.u33_rects;
+        let u33_rect_head = lvl.u33_rect_head.as_mut_slice();
         let u33_nonempty_h = lvl.u33_nonempty_h.as_mut_slice();
         let u33_nonempty_l = lvl.u33_nonempty_l.as_mut_slice();
         let done_i13 = lvl.done_i13.as_mut_slice();
@@ -5741,7 +6152,8 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
         let any_rh = r11_h_bits[0] | r11_h_bits[1] | r11_h_bits[2] | r11_h_bits[3];
 
         // SAFETY: All half-table and level-cache indices are bounded by `FactoredTables`
-        // allocations for `w` (`lr <= 6 && hr <= 6`) and `list12.len()` / `list13.len()`.
+        // allocations for `w` (`lr <= 6 && hr <= 6`), `list12.len()` / `list13.len()`, and the
+        // per-level `u33_rect_head` / `u33_rects` indices built in this call sequence.
         unsafe {
             let mut r22_pairs = [(0u64, 0u64); 16];
             let mut work = 0i64;
@@ -5764,6 +6176,9 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                     if DEPTH == 3 {
                         *u33_nonempty_h.get_unchecked_mut(i12) = 0;
                         *u33_nonempty_l.get_unchecked_mut(i12) = 0;
+                        if lr <= 5 {
+                            *u33_rect_head.get_unchecked_mut(i12) = u32::MAX;
+                        }
                     }
                 }
                 let raw12 = *list12.get_unchecked(i12);
@@ -5771,18 +6186,40 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                     continue;
                 }
                 let row12 = usize::from(raw12);
-                let p22l = b2_l_shift | (row12 & lm);
-                let p22l_ov = *low_ov.add(p22l);
-                let p22l_any = p22l_ov[0] | p22l_ov[1] | p22l_ov[2] | p22l_ov[3];
-                if (any_rl & p22l_any) == 0 {
-                    continue;
-                }
-                let p22h = b2_h_shift | (row12 >> hs);
-                let p22h_ov = *high_ov.add(p22h);
-                let p22h_any = p22h_ov[0] | p22h_ov[1] | p22h_ov[2] | p22h_ov[3];
-                if (any_rh & p22h_any) == 0 {
-                    continue;
-                }
+                let (p22l, p22h, p22l_ov, p22h_ov) = if DEPTH == 3 && lr <= 5 {
+                    let info = p22_info.get_unchecked(i12);
+                    if (any_rl & u64::from(info.any_l)) == 0 {
+                        continue;
+                    }
+                    if (any_rh & info.any_h) == 0 {
+                        continue;
+                    }
+                    (
+                        usize::from(info.p22l),
+                        usize::from(info.p22h),
+                        [
+                            u64::from(info.l_ov[0]),
+                            u64::from(info.l_ov[1]),
+                            u64::from(info.l_ov[2]),
+                            u64::from(info.l_ov[3]),
+                        ],
+                        info.h_ov,
+                    )
+                } else {
+                    let p22l = b2_l_shift | (row12 & lm);
+                    let p22l_ov = *low_ov.add(p22l);
+                    let p22l_any = p22l_ov[0] | p22l_ov[1] | p22l_ov[2] | p22l_ov[3];
+                    if (any_rl & p22l_any) == 0 {
+                        continue;
+                    }
+                    let p22h = b2_h_shift | (row12 >> hs);
+                    let p22h_ov = *high_ov.add(p22h);
+                    let p22h_any = p22h_ov[0] | p22h_ov[1] | p22h_ov[2] | p22h_ov[3];
+                    if (any_rh & p22h_any) == 0 {
+                        continue;
+                    }
+                    (p22l, p22h, p22l_ov, p22h_ov)
+                };
 
                 if DEPTH == 1 || DEPTH == 2 {
                     let mut can_reach = false;
@@ -5842,8 +6279,11 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                 } else {
                     usize::from(*done_i13.get_unchecked(i12))
                 };
-                let u33_u64 = u33_base_ptr.add(i12 * u33_words);
-                let u33_u32 = u33_u64.cast::<u32>();
+                let u33_u64 = if lr <= 5 {
+                    ptr::null_mut()
+                } else {
+                    u33_base_ptr.add(i12 * u33_words)
+                };
                 let mut nonempty_h = if is_new_i12 {
                     0u64
                 } else {
@@ -5854,7 +6294,6 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                 } else {
                     *u33_nonempty_l.get_unchecked(i12)
                 };
-
                 if done == list13.len() {
                     if nonempty_h == 0 {
                         *list12.get_unchecked_mut(i12) = raw12 | 0x8000;
@@ -5890,18 +6329,29 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                 hit_h &= hit_h - 1;
                                 b_h |= fac.high_r22_bits_w::<W>(p22h, r11h, v);
                             }
-                            let mut mh = b_h & nonempty_h;
-                            while mh != 0 {
-                                let r22h = mh.trailing_zeros() as usize;
-                                mh &= mh - 1;
-                                let row_bits = if lr <= 5 {
-                                    u64::from(*u33_u32.add(r22h))
-                                } else {
-                                    *u33_u64.add(r22h)
-                                };
-                                if (row_bits & b_l) != 0 {
-                                    *last_hit_slot = i12 as u16;
-                                    return 1;
+                            if (b_h & nonempty_h) == 0 {
+                                continue;
+                            }
+                            if lr <= 5 {
+                                let mut ri = *u33_rect_head.get_unchecked(i12);
+                                while ri != u32::MAX {
+                                    let rect = *u33_rects.get_unchecked(ri as usize);
+                                    if (b_h & rect.mh) != 0 && (b_l & u64::from(rect.ml)) != 0 {
+                                        *last_hit_slot = i12 as u16;
+                                        return 1;
+                                    }
+                                    ri = rect.next;
+                                }
+                            } else {
+                                let mut mh = b_h & nonempty_h;
+                                while mh != 0 {
+                                    let r22h = mh.trailing_zeros() as usize;
+                                    mh &= mh - 1;
+                                    let row_bits = *u33_u64.add(r22h);
+                                    if (row_bits & b_l) != 0 {
+                                        *last_hit_slot = i12 as u16;
+                                        return 1;
+                                    }
                                 }
                             }
                         }
@@ -5939,19 +6389,27 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                             hit_h &= hit_h - 1;
                             b_h |= fac.high_r22_bits_w::<W>(p22h, r11h, v);
                         }
-                        if done > 0 && (b_l & nonempty_l) != 0 {
-                            let mut mh = b_h & nonempty_h;
-                            while mh != 0 {
-                                let r22h = mh.trailing_zeros() as usize;
-                                mh &= mh - 1;
-                                let row_bits = if lr <= 5 {
-                                    u64::from(*u33_u32.add(r22h))
-                                } else {
-                                    *u33_u64.add(r22h)
-                                };
-                                if (row_bits & b_l) != 0 {
-                                    *last_hit_slot = i12 as u16;
-                                    return 1;
+                        if done > 0 && (b_l & nonempty_l) != 0 && (b_h & nonempty_h) != 0 {
+                            if lr <= 5 {
+                                let mut ri = *u33_rect_head.get_unchecked(i12);
+                                while ri != u32::MAX {
+                                    let rect = *u33_rects.get_unchecked(ri as usize);
+                                    if (b_h & rect.mh) != 0 && (b_l & u64::from(rect.ml)) != 0 {
+                                        *last_hit_slot = i12 as u16;
+                                        return 1;
+                                    }
+                                    ri = rect.next;
+                                }
+                            } else {
+                                let mut mh = b_h & nonempty_h;
+                                while mh != 0 {
+                                    let r22h = mh.trailing_zeros() as usize;
+                                    mh &= mh - 1;
+                                    let row_bits = *u33_u64.add(r22h);
+                                    if (row_bits & b_l) != 0 {
+                                        *last_hit_slot = i12 as u16;
+                                        return 1;
+                                    }
                                 }
                             }
                         }
@@ -5964,7 +6422,7 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                 }
                 let pairs_slice = r22_pairs.get_unchecked(..n_pairs);
 
-                if done == 0 {
+                if lr > 5 && done == 0 {
                     std::ptr::write_bytes(u33_u64, 0, u33_words);
                 }
 
@@ -6025,12 +6483,14 @@ fn look_ahead_fast_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: b
                                     nonempty_h |= m;
                                     nonempty_l |= ml_w;
                                     if lr <= 5 {
-                                        let ml32 = ml_w as u32;
-                                        while m != 0 {
-                                            let r22h = m.trailing_zeros() as usize;
-                                            m &= m - 1;
-                                            *u33_u32.add(r22h) |= ml32;
-                                        }
+                                        let head = u33_rect_head.get_unchecked_mut(i12);
+                                        let idx = u33_rects.len() as u32;
+                                        u33_rects.push(U33Rect {
+                                            mh: m,
+                                            ml: ml_w as u32,
+                                            next: *head,
+                                        });
+                                        *head = idx;
                                     } else {
                                         while m != 0 {
                                             let r22h = m.trailing_zeros() as usize;
@@ -6217,7 +6677,7 @@ fn look_ahead_c3_factored_w<const W: usize, const DEPTH: u8, const BUDGETED: boo
     row_phase: usize,
 ) -> i32 {
     let w = eff_w::<W>(tables.width);
-    let fac: &FactoredTables = tables.factored.as_ref().expect("factored tables");
+    let fac: &FactoredTables = tables.factored_ref();
     let lb = if W != 0 {
         fac_low_half_bits(W)
     } else {
@@ -6608,8 +7068,8 @@ fn split_build_w<const W: usize>(
     let high_a = ((a1 >> hs) << hb) | (a2 >> hs);
     sl.low_a = low_a;
     sl.high_a = high_a;
-    sl.low_mask_base = low_a << lr;
-    sl.high_mask_base = high_a << hr;
+    sl.low_mask_ptr = fac.low_half_masks.as_ptr().wrapping_add(low_a << lr);
+    sl.high_mask_ptr = fac.high_half_masks.as_ptr().wrapping_add(high_a << hr);
     sl.b2_l = b2 & lm;
     sl.c2_l = c2 & lm;
     sl.b2_h = b2 >> hs;
@@ -6845,6 +7305,9 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
             cache.entries.clear();
             // SAFETY: `l12_ptr..l12_ptr+l12_len` and `l13_ptr..l13_ptr+l13_len` point into
             // immutable `FactoredTables` or `SplitLevel::single13_*` (disjoint from `u33_cache`).
+            // `act13[..n_act13]` is initialized as it is filled (bounded by `s13.len() <= 128`)
+            // and `r12_built[r12]` is initialized on first touch before later reads; all pair,
+            // mask, offset, and row indices are bounded by `FactoredTables` allocations.
             unsafe {
                 let s12 = std::slice::from_raw_parts(l12_ptr, l12_len);
                 let s13 = std::slice::from_raw_parts(l13_ptr, l13_len);
@@ -6854,7 +7317,7 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                 for &u12_u8 in s12 {
                     r12_mask |= 1u64 << res(usize::from(u12_u8));
                 }
-                let mut act13 = [(0u8, 0u8, 0u64); 128];
+                let mut act13 = [MaybeUninit::<(u8, u8, u64)>::uninit(); 128];
                 let mut n_act13 = 0usize;
                 for &u13_u8 in s13 {
                     let u13 = usize::from(u13_u8);
@@ -6862,14 +7325,18 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                     let p23_ov = *ov_masks_ptr.add(p23);
                     let p23_any = p23_ov[0] | p23_ov[1] | p23_ov[2] | p23_ov[3];
                     if (p23_any & r12_mask) != 0 {
-                        *act13.get_unchecked_mut(n_act13) = (u13_u8, ov(u13) as u8, p23_any);
+                        act13
+                            .get_unchecked_mut(n_act13)
+                            .write((u13_u8, ov(u13) as u8, p23_any));
                         n_act13 += 1;
                     }
                 }
+                let act13 =
+                    std::slice::from_raw_parts(act13.as_ptr().cast::<(u8, u8, u64)>(), n_act13);
 
                 // Deduplicate `u12`s sharing the same `r12` (differing only in `ov12`).
                 let mut r12_done_mask = 0u64;
-                let mut r12_built = [(0u16, 0u16, 0u64); 64];
+                let mut r12_built = [MaybeUninit::<(u16, u16, u64)>::uninit(); 64];
 
                 for &u12_u8 in s12 {
                     let u12 = usize::from(u12_u8);
@@ -6878,7 +7345,8 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                     let p22 = (b2 << bits) | u12;
 
                     if ((r12_done_mask >> r12) & 1) != 0 {
-                        let (prev_start, prev_len, prev_any) = *r12_built.get_unchecked(r12);
+                        let (prev_start, prev_len, prev_any) =
+                            *r12_built.get_unchecked(r12).assume_init_ref();
                         if prev_len != 0 {
                             let p22_ov = *ov_masks_ptr.add(p22);
                             let p22_any = p22_ov[0] | p22_ov[1] | p22_ov[2] | p22_ov[3];
@@ -6897,9 +7365,9 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                         continue;
                     }
 
-                    let mut u33_by = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); 16];
+                    let mut u33_by = [MaybeUninit::<[u64; 4]>::uninit(); 16];
                     let mut active = 0u16;
-                    for &(u13_u8, ov13_u8, p23_any) in act13.get_unchecked(..n_act13) {
+                    for &(u13_u8, ov13_u8, p23_any) in act13 {
                         if ((p23_any >> r12) & 1) == 0 {
                             continue;
                         }
@@ -6912,7 +7380,7 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                         let ov13 = usize::from(ov13_u8);
                         let o23 = offs_ptr.add(p23 * offs_per_pair + (r12 << 2));
                         let rows23_base = rows_ptr.add(p23 << bits);
-                        let u13_shift = u13 << bits;
+                        let ov_base = ov_masks_ptr.add(u13 << bits);
                         while m23 != 0 {
                             let ov23 = m23.trailing_zeros() as usize;
                             m23 &= m23 - 1;
@@ -6929,8 +7397,7 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                                 [0u64; 4]
                             };
                             for i23 in s23..(s23 + len23) {
-                                let m = *ov_masks_ptr
-                                    .add(u13_shift | usize::from(*rows23_base.add(i23)));
+                                let m = *ov_base.add(usize::from(*rows23_base.add(i23)));
                                 acc[0] |= m[0];
                                 acc[1] |= m[1];
                                 acc[2] |= m[2];
@@ -6941,7 +7408,7 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                     }
                     r12_done_mask |= 1u64 << r12;
                     if active == 0 {
-                        *r12_built.get_unchecked_mut(r12) = (0, 0, 0);
+                        r12_built.get_unchecked_mut(r12).write((0, 0, 0));
                         continue;
                     }
                     let start = cache.entries.len() as u16;
@@ -6956,8 +7423,15 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                         let u_any = u[0] | u[1] | u[2] | u[3];
                         if u_any != 0 {
                             plan_any |= u_any;
+                            let u33 = if res_bits <= 5 {
+                                SplitU33Masks {
+                                    narrow: [u[0] as u32, u[1] as u32, u[2] as u32, u[3] as u32],
+                                }
+                            } else {
+                                SplitU33Masks { wide: u }
+                            };
                             cache.entries.push(SplitU33Entry {
-                                u33: u,
+                                u33,
                                 u33_any: u_any,
                                 ov13_x4: (ov13 << 2) as u8,
                                 ov23: ov23 as u8,
@@ -6965,7 +7439,9 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                         }
                     }
                     let len = (cache.entries.len() as u16) - start;
-                    *r12_built.get_unchecked_mut(r12) = (start, len, plan_any);
+                    r12_built
+                        .get_unchecked_mut(r12)
+                        .write((start, len, plan_any));
                     if len != 0 {
                         let p22_ov = *ov_masks_ptr.add(p22);
                         let p22_any = p22_ov[0] | p22_ov[1] | p22_ov[2] | p22_ov[3];
@@ -6989,22 +7465,23 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
         let cache = &sl.u33_cache[half_idx];
         let entries = cache.entries.as_slice();
         let mut word_mask = 0u16;
-        // SAFETY: All pair, mask, r22_bits, and entry indices are bounded by `FactoredTables`
-        // allocations and `cache.entries.len()`.
+        // SAFETY: All pair, mask, and lane indices are bounded by `FactoredTables` allocations,
+        // `n_lanes <= 4`, `entries_ptr.add(start..end)` stays within `cache.entries`, and the
+        // active `SplitU33Masks` union variant matches the `res_bits <= 5` layout used at build.
         unsafe {
             for plan in &cache.plans {
                 if ((plan.p22_any >> r11) & 1) == 0 {
                     continue;
                 }
-                let raw_m22 = u8::from(((plan.p22_ov[0] >> r11) & 1) != 0)
-                    | (u8::from(((plan.p22_ov[1] >> r11) & 1) != 0) << 1)
-                    | (u8::from(((plan.p22_ov[2] >> r11) & 1) != 0) << 2)
-                    | (u8::from(((plan.p22_ov[3] >> r11) & 1) != 0) << 3);
+                let raw_m22 = (((plan.p22_ov[0] >> r11) & 1) as u8)
+                    | ((((plan.p22_ov[1] >> r11) & 1) as u8) << 1)
+                    | ((((plan.p22_ov[2] >> r11) & 1) as u8) << 2)
+                    | ((((plan.p22_ov[3] >> r11) & 1) as u8) << 3);
                 let p22 = usize::from(plan.p22);
                 let plan_any = plan.any_r22;
-                let mut r22_bits = [0u64; 4];
-                let mut m22 = 0u8;
-                let mut m22_full_mask = 0u64;
+                let mut lane_b22 = [0u64; 4];
+                let mut lane_shift = [0u8; 4];
+                let mut n_lanes = 0usize;
                 let mut mv0 = raw_m22;
                 while mv0 != 0 {
                     let ov22 = mv0.trailing_zeros() as usize;
@@ -7015,45 +7492,50 @@ fn split_half_set_w<const W: usize, const HIGH: bool>(
                         fac.low_r22_bits_w::<W>(p22, r11, ov22)
                     };
                     if (b & plan_any) != 0 {
-                        *r22_bits.get_unchecked_mut(ov22) = b;
-                        m22 |= 1u8 << ov22;
-                        m22_full_mask |= 0x0Fu64 << (ov22 << 4);
+                        *lane_b22.get_unchecked_mut(n_lanes) = b;
+                        *lane_shift.get_unchecked_mut(n_lanes) = (ov22 << 4) as u8;
+                        n_lanes += 1;
                     }
                 }
-                if m22 == 0 {
+                if n_lanes == 0 {
                     continue;
                 }
 
                 let start = usize::from(plan.start);
                 let end = start + usize::from(plan.len);
                 let plan_ov12 = plan.ov12;
-                for entry in entries.get_unchecked(start..end) {
-                    let word_idx = usize::from(entry.ov13_x4 | plan_ov12);
-                    let s23_shift = usize::from(entry.ov23) << 2;
+                let entries_ptr = entries.as_ptr();
+                let mut ep = entries_ptr.add(start);
+                let endp = entries_ptr.add(end);
+                while ep != endp {
+                    // Entries are emitted in ascending `(ov13, ov23)` order, so all entries
+                    // sharing a `word_idx` are contiguous; load/store the set word once.
+                    let ov13_x4 = (*ep).ov13_x4;
+                    let word_idx = usize::from(ov13_x4 | plan_ov12);
                     let mut acc = *set.get_unchecked(word_idx);
-                    let sat_mask = m22_full_mask << s23_shift;
-                    if (acc & sat_mask) == sat_mask {
-                        continue;
-                    }
-                    let u33_ov = &entry.u33;
-                    let u33_any = entry.u33_any;
-                    let mut mv22 = m22;
-                    while mv22 != 0 {
-                        let ov22 = mv22.trailing_zeros() as usize;
-                        mv22 &= mv22 - 1;
-                        let nib_shift = (ov22 << 4) | s23_shift;
-                        if ((acc >> nib_shift) & 0x0F) == 0x0F {
-                            continue;
+                    loop {
+                        let entry = &*ep;
+                        ep = ep.add(1);
+                        let s23_shift = usize::from(entry.ov23) << 2;
+                        let u33_any = entry.u33_any;
+                        let mut k = 0usize;
+                        while k < n_lanes {
+                            let b22 = *lane_b22.get_unchecked(k);
+                            if (b22 & u33_any) != 0 {
+                                let nib_shift =
+                                    usize::from(*lane_shift.get_unchecked(k)) | s23_shift;
+                                let nib = if res_bits <= 5 {
+                                    u33_nibble_narrow(b22, &entry.u33.narrow)
+                                } else {
+                                    u33_nibble_wide(b22, &entry.u33.wide)
+                                };
+                                acc |= nib << nib_shift;
+                            }
+                            k += 1;
                         }
-                        let b22 = *r22_bits.get_unchecked(ov22);
-                        if (b22 & u33_any) == 0 {
-                            continue;
+                        if ep == endp || (*ep).ov13_x4 != ov13_x4 {
+                            break;
                         }
-                        let nib = u64::from((b22 & u33_ov[0]) != 0)
-                            | (u64::from((b22 & u33_ov[1]) != 0) << 1)
-                            | (u64::from((b22 & u33_ov[2]) != 0) << 2)
-                            | (u64::from((b22 & u33_ov[3]) != 0) << 3);
-                        acc |= nib << nib_shift;
                     }
                     if acc != 0 {
                         *set.get_unchecked_mut(word_idx) = acc;
@@ -7405,15 +7887,15 @@ fn look_ahead_split_loop_w<const W: usize, const KNOWN13: bool>(
     rows_h: &[u8],
     mut cm: u8,
 ) -> bool {
-    let read_low = can_read_cache
-        && (can_write_cache
-            || (side_caches[0].half_a == sl.low_a && side_caches[0].ctx == sl.ctx_l));
-    let read_high = can_read_cache
-        && (can_write_cache
-            || (side_caches[1].half_a == sl.high_a && side_caches[1].ctx == sl.ctx_h));
+    // `low_a`/`high_a` are at most 16 bits for `W <= MAXWIDTH == 14`; `ctx` uses at most 40
+    // bits, so both fit in one 64-bit cache key.
+    let low_key = (sl.ctx_l << 16) | sl.low_a as u64;
+    let high_key = (sl.ctx_h << 16) | sl.high_a as u64;
+    let read_low = can_read_cache && (can_write_cache || side_caches[0].key == low_key);
+    let read_high = can_read_cache && (can_write_cache || side_caches[1].key == high_key);
     if can_write_cache {
-        side_caches[0].sync_key(sl.low_a, sl.ctx_l);
-        side_caches[1].sync_key(sl.high_a, sl.ctx_h);
+        side_caches[0].sync_key(low_key);
+        side_caches[1].sync_key(high_key);
     }
     let [low_c, high_c] = side_caches;
     let mut r11_l_buf = [MaybeUninit::<u8>::uninit(); 128];
@@ -7461,9 +7943,17 @@ fn look_ahead_split_loop_w<const W: usize, const KNOWN13: bool>(
                 let m = unsafe { fac.high_r22_bits_w::<W>(sl.high_a, cand_high, v) };
                 extract_r11_from_mask(m, &mut r11_h_buf)
             } else {
-                let hs_i = usize::from(off_h[v]);
-                let h_len = fac_wrap_len(off_h[v], off_h[v + 1]);
-                extract_r11_from_rows_high(&rows_h[hs_i..hs_i + h_len], &mut r11_h_buf)
+                // SAFETY: `v < 4` selects valid per-pair offsets for this half's row table.
+                let (hs_i, h_len) = unsafe {
+                    let start = *off_h.get_unchecked(v);
+                    let end = *off_h.get_unchecked(v + 1);
+                    (usize::from(start), fac_wrap_len(start, end))
+                };
+                // SAFETY: `off_h[v..=v+1]` encodes a group within this half's row table.
+                extract_r11_from_rows_high(
+                    unsafe { rows_h.get_unchecked(hs_i..hs_i + h_len) },
+                    &mut r11_h_buf,
+                )
             };
             // SAFETY: `v < 4`, `cand_low < 128`.
             let set_l = unsafe { low_c.unions.get_unchecked(v).get_unchecked(cand_low) };
@@ -7519,9 +8009,18 @@ fn look_ahead_split_loop_w<const W: usize, const KNOWN13: bool>(
                 let m = unsafe { fac.low_r22_bits_w::<W>(sl.low_a, cand_low, v) };
                 extract_r11_from_mask(m, &mut r11_l_buf)
             } else {
-                let ls = usize::from(off_l[v]);
-                let l_len = fac_wrap_len(off_l[v], off_l[v + 1]);
-                extract_r11_from_rows_low(&rows_l[ls..ls + l_len], rm, &mut r11_l_buf)
+                // SAFETY: `v < 4` selects valid per-pair offsets for this half's row table.
+                let (ls, l_len) = unsafe {
+                    let start = *off_l.get_unchecked(v);
+                    let end = *off_l.get_unchecked(v + 1);
+                    (usize::from(start), fac_wrap_len(start, end))
+                };
+                // SAFETY: `off_l[v..=v+1]` encodes a group within this half's row table.
+                extract_r11_from_rows_low(
+                    unsafe { rows_l.get_unchecked(ls..ls + l_len) },
+                    rm,
+                    &mut r11_l_buf,
+                )
             };
             // SAFETY: `v < 4`, `cand_high < 128`.
             let set_h = unsafe { high_c.unions.get_unchecked(v).get_unchecked(cand_high) };
@@ -7572,18 +8071,35 @@ fn look_ahead_split_loop_w<const W: usize, const KNOWN13: bool>(
             let m = unsafe { fac.low_r22_bits_w::<W>(sl.low_a, cand_low, v) };
             extract_r11_from_mask(m, &mut r11_l_buf)
         } else {
-            let ls = usize::from(off_l[v]);
-            let l_len = fac_wrap_len(off_l[v], off_l[v + 1]);
-            extract_r11_from_rows_low(&rows_l[ls..ls + l_len], rm, &mut r11_l_buf)
+            // SAFETY: `v < 4` selects valid per-pair offsets for this half's row table.
+            let (ls, l_len) = unsafe {
+                let start = *off_l.get_unchecked(v);
+                let end = *off_l.get_unchecked(v + 1);
+                (usize::from(start), fac_wrap_len(start, end))
+            };
+            // SAFETY: `off_l[v..=v+1]` encodes a group within this half's row table.
+            extract_r11_from_rows_low(
+                unsafe { rows_l.get_unchecked(ls..ls + l_len) },
+                rm,
+                &mut r11_l_buf,
+            )
         };
         let r11_h = if hr <= 6 {
             // SAFETY: `hr <= 6` and indices bounded by `FactoredTables`.
             let m = unsafe { fac.high_r22_bits_w::<W>(sl.high_a, cand_high, v) };
             extract_r11_from_mask(m, &mut r11_h_buf)
         } else {
-            let hs_i = usize::from(off_h[v]);
-            let h_len = fac_wrap_len(off_h[v], off_h[v + 1]);
-            extract_r11_from_rows_high(&rows_h[hs_i..hs_i + h_len], &mut r11_h_buf)
+            // SAFETY: `v < 4` selects valid per-pair offsets for this half's row table.
+            let (hs_i, h_len) = unsafe {
+                let start = *off_h.get_unchecked(v);
+                let end = *off_h.get_unchecked(v + 1);
+                (usize::from(start), fac_wrap_len(start, end))
+            };
+            // SAFETY: `off_h[v..=v+1]` encodes a group within this half's row table.
+            extract_r11_from_rows_high(
+                unsafe { rows_h.get_unchecked(hs_i..hs_i + h_len) },
+                &mut r11_h_buf,
+            )
         };
 
         let pick_low = if can_write_cache {
@@ -7725,18 +8241,14 @@ fn look_ahead_split_inner_w<const W: usize>(
         .as_ref()
         .expect("factored half-tables for split lookahead");
     scratch.ensure_split_level(cand_row);
-    if !scratch.split_levels[cand_row].built {
-        split_build_w::<W>(
-            fac,
-            phases,
-            &mut scratch.split_levels[cand_row],
-            path_rows,
-            cand_row,
-            row_phase,
-        );
+    // SAFETY: `ensure_split_level` guarantees `split_levels.len() > cand_row`.
+    let sl = unsafe { scratch.split_levels.get_unchecked_mut(cand_row) };
+    if !sl.built {
+        split_build_w::<W>(fac, phases, sl, path_rows, cand_row, row_phase);
     }
-    let sl = &mut scratch.split_levels[cand_row];
-    let cand = usize::from(path_rows[cand_row]);
+    debug_assert!(cand_row < path_rows.len());
+    // SAFETY: `cand_row` is a valid row index supplied by the search path.
+    let cand = usize::from(unsafe { *path_rows.get_unchecked(cand_row) });
     let lr = if W != 0 {
         fac_low_result_bits(W)
     } else {
@@ -7776,8 +8288,10 @@ fn look_ahead_split_inner_w<const W: usize>(
     let cand_low = cand & rm;
     let cand_high = cand >> lr;
 
-    let common = fac.low_half_masks[sl.low_mask_base | cand_low]
-        & fac.high_half_masks[sl.high_mask_base | cand_high];
+    // SAFETY: `split_build_w` set both mask pointers into immutable `FactoredTables` buffers at
+    // `*_a << *_result_bits` with `*_a < 2^(2*half_bits)` and `cand_* < 2^result_bits`; the mask
+    // buffers hold `2^(2*half_bits + result_bits)` entries, so both offsets are in bounds.
+    let common = unsafe { *sl.low_mask_ptr.add(cand_low) & *sl.high_mask_ptr.add(cand_high) };
     if common == 0 {
         return false;
     }
@@ -7788,7 +8302,9 @@ fn look_ahead_split_inner_w<const W: usize>(
         return false;
     }
 
-    let is_c3 = phases.triple_off[row_phase] == phases.period;
+    debug_assert!(row_phase < phases.triple_off.len());
+    // SAFETY: `row_phase < MAXPERIOD` is maintained by the periodic search callers.
+    let is_c3 = unsafe { *phases.triple_off.get_unchecked(row_phase) } == phases.period;
     if is_c3 {
         let c1_l = cand & ((1usize << lb) - 1);
         let c1_h = cand >> hs;
@@ -7801,22 +8317,39 @@ fn look_ahead_split_inner_w<const W: usize>(
     let known13_base = usize::from(sl.single13_h & 3) * 4;
     let low_a = sl.low_a;
     let high_a = sl.high_a;
-    if scratch.split_side_caches[cand_row].is_none() {
-        scratch.split_side_caches[cand_row] =
-            Some(Box::new([SplitSideCache::new(), SplitSideCache::new()]));
-    }
+    // SAFETY: `ensure_split_level` grows `split_side_caches` to the same capacity as
+    // `split_levels`, so `cand_row` is in bounds.
+    let side_slot = unsafe { scratch.split_side_caches.get_unchecked_mut(cand_row) };
+    let side_caches: &mut [SplitSideCache; 2] =
+        side_slot.get_or_insert_with(|| Box::new([SplitSideCache::new(), SplitSideCache::new()]));
     let l0_tabs = scratch
         .l0_split
         .get_or_insert_with(|| [L0SplitTable::new(), L0SplitTable::new()]);
-    let side_caches: &mut [SplitSideCache; 2] = scratch.split_side_caches[cand_row]
-        .as_deref_mut()
-        .expect("per-level split side cache");
-    let sl = &mut scratch.split_levels[cand_row];
 
-    let off_l = &fac.low_half_offsets[low_a * low_opp + (cand_low << 2)..];
-    let off_h = &fac.high_half_offsets[high_a * high_opp + (cand_high << 2)..];
-    let rows_l = &fac.low_half_rows[low_a << lb..];
-    let rows_h = &fac.high_half_rows[high_a << hb..];
+    let off_l_idx = low_a * low_opp + (cand_low << 2);
+    let off_h_idx = high_a * high_opp + (cand_high << 2);
+    let rows_l_idx = low_a << lb;
+    let rows_h_idx = high_a << hb;
+    debug_assert!(off_l_idx + 4 < fac.low_half_offsets.len());
+    debug_assert!(off_h_idx + 4 < fac.high_half_offsets.len());
+    debug_assert!(rows_l_idx + (1usize << lb) <= fac.low_half_rows.len());
+    debug_assert!(rows_h_idx + (1usize << hb) <= fac.high_half_rows.len());
+    // SAFETY: `split_build_w` restricts `low_a`/`high_a` to valid pair indices and the remaining
+    // offset/row slice lengths cover every `v < 4` lookup and per-pair row bucket for this half.
+    let (off_l, off_h, rows_l, rows_h) = unsafe {
+        (
+            std::slice::from_raw_parts(
+                fac.low_half_offsets.as_ptr().add(off_l_idx),
+                fac.low_half_offsets.len() - off_l_idx,
+            ),
+            std::slice::from_raw_parts(
+                fac.high_half_offsets.as_ptr().add(off_h_idx),
+                fac.high_half_offsets.len() - off_h_idx,
+            ),
+            std::slice::from_raw_parts(fac.low_half_rows.as_ptr().add(rows_l_idx), 1usize << lb),
+            std::slice::from_raw_parts(fac.high_half_rows.as_ptr().add(rows_h_idx), 1usize << hb),
+        )
+    };
 
     let tabs = split_cache.get_or_alloc();
     let can_read_cache = !is_c3;

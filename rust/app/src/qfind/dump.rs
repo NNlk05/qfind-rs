@@ -398,10 +398,7 @@ pub fn load_state(
                 let v = read_next_u64(&mut reader, &mut line, &path)?;
                 *slot = v as u16;
             }
-            if (ext_index as usize) >= ext_rows.len() {
-                ext_rows.resize_with((ext_index as usize) + 1, || None);
-            }
-            ext_rows[ext_index as usize] = Some(er);
+            ext_rows.set_some(ext_index as usize, er);
             queue.ext_index[queue.ext_q_tail as usize] = ext_index;
             ext_index += 1;
             queue.ext_q_tail += 1;
